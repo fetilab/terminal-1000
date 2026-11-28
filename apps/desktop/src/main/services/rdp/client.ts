@@ -231,6 +231,8 @@ export class RdpClient {
   private mode: 'pull' | 'stream' = 'pull'
 
   private inbox: Buffer = Buffer.alloc(0)
+  /** 最近一次 fastpath 解析失败的原因（诊断用，测试可断言） */
+  private lastParseError: string | null = null
   private waiters: Array<() => void> = []
 
   private userId = 0
@@ -1136,12 +1138,31 @@ export class RdpClient {
         this.handleTpkt(frame.frame.payload)
         continue
       }
-      const res = parseFastpath(this.inbox, {
-        orderState: this.orderState,
-        onFrame: (cmds) => this.emitFrame(cmds),
-        onPointer: (p) => this.events.pointer?.(p),
-        onUnknown: (code, size) => this.logUnknown(`fastpath-update-${code.toString(16)}`, size),
-      })
+      let res: ReturnType<typeof parseFastpath>
+      try {
+        res = parseFastpath(this.inbox, {
+          orderState: this.orderState,
+          onFrame: (cmds) => this.emitFrame(cmds),
+          onPointer: (p) => this.events.pointer?.(p),
+          onUnknown: (code, size) => this.logUnknown(`fastpath-update-${code.toString(16)}`, size),
+        })
+      } catch (err) {
+        /**
+         * fastpath 解析失败**必须**把坏帧切掉再继续。
+         *
+         * 这里抛出的异常（典型是某个位图/绘图指令的字段我们还没实现对）如果
+         * 逃出读循环，`inbox` 不会前进：之后每个数据块都会拿同一段字节重试、
+         * 再抛一次，而排在它后面的**所有**消息（慢速路径的剪贴板/动态通道数据）
+         * 永远轮不到处理 —— 现象就是"服务端明明在发，客户端一声不吭"。
+         *
+         * fastpath 帧是自包含的（帧头里的总长已在 parseFastpath 里校验过），
+         * 丢弃这一批不会破坏后续帧边界；画面下一帧会重绘这块区域。
+         */
+        this.logUnknown('fastpath-parse-failed', this.inbox.length)
+        this.lastParseError = err instanceof Error ? err.message : String(err)
+        this.inbox = Buffer.alloc(0)
+        return
+      }
       if (res.consumed <= 0) return
       this.inbox = this.inbox.subarray(res.consumed)
     }

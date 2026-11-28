@@ -82,12 +82,18 @@ describe('CLIPRDR 报文编解码', () => {
     expect(back.map((f) => f.id)).toEqual([13, 1])
   })
 
-  it('开长名字时标准格式也必须带空名字（一个 NUL），否则整张表错位', () => {
+  it('开长名字时名字是 UTF-16LE + 双字节 NUL（空名字 = 0x0000，不是单字节）', () => {
     const pdu = encodeFormatList([{ id: CF.UNICODETEXT }, { id: CF.TEXT }], true)
-    // 8 头 + (4+1) + (4+1)
-    expect(pdu.length).toBe(8 + 10)
+    // 8 头 + (4+2) + (4+2)：空名字占两个 0x00
+    expect(pdu.length).toBe(8 + 12)
     const back = parseFormatList(parseCliprdr(pdu)!, true)
     expect(back).toEqual([{ id: 13 }, { id: 1 }])
+  })
+
+  it('非空格式名按 UTF-16LE 往返（真实格式名场景）', () => {
+    const pdu = encodeFormatList([{ id: 0xc000, name: 'text/plain' }, { id: CF.UNICODETEXT }], true)
+    const back = parseFormatList(parseCliprdr(pdu)!, true)
+    expect(back).toEqual([{ id: 0xc000, name: 'text/plain' }, { id: 13 }])
   })
 })
 
@@ -133,26 +139,45 @@ function harness(): { ch: CliprdrChannel; sent: Buffer[]; remote: string[] } {
 const types = (pdus: Buffer[]): number[] => pdus.map((p) => p.readUInt16LE(0))
 
 describe('CLIPRDR 状态机', () => {
-  it('MONITOR_READY 之后先发能力集、再发格式列表', () => {
+  it('MONITOR_READY 之后先发能力集、再发空格式表（本地无文本）', () => {
     const { ch, sent } = harness()
     expect(ch.isReady).toBe(false)
     ch.handle(encodeMonitorReady())
     expect(ch.isReady).toBe(true)
     // 顺序不能反：先能力集后格式列表，否则服务端按无长名字解析
     expect(types(sent)).toEqual([CLIPRDR_MSG.CLIP_CAPS, CLIPRDR_MSG.FORMAT_LIST])
+    // 本地没有文本时必须是**空表**（只有 8 字节头，dataLen=0），对齐真客户端；
+    // 发非空表时 rdpclip 会回 RESPONSE_OK 然后不再转发任何东西。
+    expect(sent[1]!.length).toBe(8)
+    expect(sent[1]!.readUInt32LE(4)).toBe(0)
+    expect(parseFormatList(parseCliprdr(sent[1]!)!, false)).toEqual([])
+  })
+
+  it('连接前本地已有文本：MONITOR_READY 声明的就是非空表', () => {
+    const { ch, sent } = harness()
+    // 通道未就绪时 setLocalText 只记住内容，不发送
+    ch.setLocalText('hello')
+    expect(sent).toEqual([])
+    ch.handle(encodeMonitorReady())
+    expect(types(sent)).toEqual([CLIPRDR_MSG.CLIP_CAPS, CLIPRDR_MSG.FORMAT_LIST])
     const list = parseFormatList(parseCliprdr(sent[1]!)!, false)
     expect(list.map((f) => f.id)).toEqual([CF.UNICODETEXT, CF.TEXT])
   })
 
-  it('远端声明格式后：回 FORMAT_LIST_RESPONSE 并请求 Unicode 数据', () => {
+  it('远端声明格式后：先 LOCK、再回 FORMAT_LIST_RESPONSE、再请求 Unicode 数据', () => {
     const { ch, sent } = harness()
     ch.handle(encodeMonitorReady())
     sent.length = 0
     const list = encodeFormatList([{ id: CF.DIB }, { id: CF.UNICODETEXT }], false)
     ch.handle(list)
-    expect(types(sent)).toEqual([CLIPRDR_MSG.FORMAT_LIST_RESPONSE, CLIPRDR_MSG.FORMAT_DATA_REQUEST])
-    expect(sent[0]!.readUInt16LE(2)).toBe(CLIPRDR_FLAG.RESPONSE_OK)
-    expect(sent[1]!.readUInt32LE(8)).toBe(CF.UNICODETEXT)
+    // 真客户端顺序：LOCK_CLIPDATA → FORMAT_LIST_RESPONSE → FORMAT_DATA_REQUEST
+    expect(types(sent)).toEqual([
+      CLIPRDR_MSG.LOCK_CLIPDATA,
+      CLIPRDR_MSG.FORMAT_LIST_RESPONSE,
+      CLIPRDR_MSG.FORMAT_DATA_REQUEST,
+    ])
+    expect(sent[1]!.readUInt16LE(2)).toBe(CLIPRDR_FLAG.RESPONSE_OK)
+    expect(sent[2]!.readUInt32LE(8)).toBe(CF.UNICODETEXT)
   })
 
   it('远端只有 CF_TEXT 时退一步请求 1 号格式', () => {
@@ -160,15 +185,44 @@ describe('CLIPRDR 状态机', () => {
     ch.handle(encodeMonitorReady())
     sent.length = 0
     ch.handle(encodeFormatList([{ id: CF.TEXT }], false))
-    expect(sent[1]!.readUInt32LE(8)).toBe(CF.TEXT)
+    const req = sent.find((p) => p.readUInt16LE(0) === CLIPRDR_MSG.FORMAT_DATA_REQUEST)
+    expect(req!.readUInt32LE(8)).toBe(CF.TEXT)
   })
 
-  it('远端没有我们认识的格式时只回执、不发请求', () => {
+  it('远端没有我们认识的格式时只 LOCK + 回执、不发请求', () => {
     const { ch, sent } = harness()
     ch.handle(encodeMonitorReady())
     sent.length = 0
     ch.handle(encodeFormatList([{ id: CF.DIB }], false))
-    expect(types(sent)).toEqual([CLIPRDR_MSG.FORMAT_LIST_RESPONSE])
+    expect(types(sent)).toEqual([CLIPRDR_MSG.LOCK_CLIPDATA, CLIPRDR_MSG.FORMAT_LIST_RESPONSE])
+  })
+
+  it('连续两次 FORMAT_LIST：先解锁上一个 id 再锁定新 id', () => {
+    const { ch, sent } = harness()
+    ch.handle(encodeMonitorReady())
+    sent.length = 0
+    ch.handle(encodeFormatList([{ id: CF.UNICODETEXT }], false))
+    // LOCK(1) + RESPONSE + DATA_REQUEST
+    expect(sent[0]!.readUInt32LE(8)).toBe(1)
+    sent.length = 0
+    ch.handle(encodeFormatList([{ id: CF.UNICODETEXT }], false))
+    // UNLOCK(1) → LOCK(2) → RESPONSE
+    expect(types(sent).slice(0, 3)).toEqual([
+      CLIPRDR_MSG.UNLOCK_CLIPDATA,
+      CLIPRDR_MSG.LOCK_CLIPDATA,
+      CLIPRDR_MSG.FORMAT_LIST_RESPONSE,
+    ])
+    expect(sent[0]!.readUInt32LE(8)).toBe(1)
+    expect(sent[1]!.readUInt32LE(8)).toBe(2)
+  })
+
+  it('取到数据后自动解锁', () => {
+    const { ch, sent } = harness()
+    ch.handle(encodeMonitorReady())
+    ch.handle(encodeFormatList([{ id: CF.UNICODETEXT }], false))
+    sent.length = 0
+    ch.handle(encodeFormatDataResponse(encodeUnicodeText('远端文本')))
+    expect(types(sent)).toEqual([CLIPRDR_MSG.UNLOCK_CLIPDATA])
   })
 
   it('收到 FORMAT_DATA_RESPONSE 后回调解码文本', () => {

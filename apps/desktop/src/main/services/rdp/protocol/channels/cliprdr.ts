@@ -169,23 +169,36 @@ export interface CliprdrFormat {
 /**
  * `CB_FORMAT_LIST`：声明本地剪贴板"能提供哪些格式"。
  *
- * 开了长格式名之后，**每个**条目后面都必须跟一个 NUL 结尾的字符串
- * （标准格式也要跟，内容可以是空串）。漏掉时服务端会把下一个条目的
- * formatId 当成名字读到 `\0` 为止，整张表从此错位 —— 表现为"只认出第一个格式"。
+ * ## 长格式名的编码是 **UTF-16LE + 双字节 NUL**，不是 UTF-8
+ *
+ * [MS-RDPECLIP] 2.2.2.1.1.1：开了长格式名后，每个条目是
+ * `formatId(4) | formatName(UTF-16LE, 以 0x0000 结尾)`。
+ * 标准格式也要写名字段，内容为空串（**两个 0x00 字节**）。
+ *
+ * 踩过的坑：这里曾经按 UTF-8 写名字、空名只写一个 0x00。服务端按 UTF-16 读时，
+ * 下一个条目的 formatId 首字节被当成名字的第二个字节 —— 实测远端剪贴板里
+ * 出现了名为 `Ā` 的垃圾格式（0x0000 与 0x01 拼成 U+0100），格式表整体错位，
+ * 于是本地→远端方向永远拿不到数据请求。
  */
 export function encodeFormatList(formats: CliprdrFormat[], longNames: boolean): Buffer {
   const w = new ByteWriter()
   for (const f of formats) {
     w.u32(f.id)
     if (longNames) {
-      if (f.name !== undefined && f.name.length > 0) w.raw(Buffer.from(f.name, 'utf8'))
-      w.u8(0)
+      if (f.name !== undefined && f.name.length > 0) w.raw(Buffer.from(f.name, 'utf16le'))
+      w.u16(0) // UTF-16LE 的空名字 = 两个 0x00，缺一个就会吃掉下一个 formatId 的首字节
     }
   }
   return encodeCliprdr(CLIPRDR_MSG.FORMAT_LIST, 0, w.build())
 }
 
-/** 解析 `CB_FORMAT_LIST`（头部里没有条目数，只能一路读到尾） */
+/**
+ * 解析 `CB_FORMAT_LIST`（头部里没有条目数，只能一路读到尾）。
+ *
+ * 长格式名按 **UTF-16LE、以 0x0000 结尾** 读 —— 与 `encodeFormatList` 对称。
+ * 按单字节 NUL / UTF-8 读会把空名字的第二个 0x00 留给下一个条目，
+ * 从此整表错位（服务端自己的格式表里标准格式全是空名字，正是这个场景）。
+ */
 export function parseFormatList(msg: CliprdrMessage, longNames: boolean): CliprdrFormat[] {
   const out: CliprdrFormat[] = []
   const r = new ByteReader(msg.data)
@@ -193,17 +206,23 @@ export function parseFormatList(msg: CliprdrMessage, longNames: boolean): Cliprd
     const id = r.u32()
     let name: string | undefined
     if (longNames) {
-      const bytes: number[] = []
-      let ok = false
-      while (r.remaining > 0) {
-        const b = r.u8()
-        if (b === 0) {
-          ok = true
+      const units: number[] = []
+      let terminated = false
+      while (r.remaining >= 2) {
+        const unit = r.u16()
+        if (unit === 0) {
+          terminated = true
           break
         }
-        bytes.push(b)
+        units.push(unit)
       }
-      if (ok && bytes.length > 0) name = Buffer.from(bytes).toString('utf8')
+      // 名字字段必须在（即双字节 NUL 已消费）；只有末尾缺 NUL 时才视为截断
+      if (!terminated) break
+      if (units.length > 0) {
+        const buf = Buffer.alloc(units.length * 2)
+        units.forEach((u, i) => buf.writeUInt16LE(u, i * 2))
+        name = buf.toString('utf16le')
+      }
     }
     out.push(name === undefined ? { id } : { id, name })
   }
@@ -223,6 +242,26 @@ export function encodeFormatDataRequest(formatId: number): Buffer {
   const w = new ByteWriter()
   w.u32(formatId)
   return encodeCliprdr(CLIPRDR_MSG.FORMAT_DATA_REQUEST, 0, w.build())
+}
+
+/**
+ * `CB_LOCK_CLIPDATA` / `CB_UNLOCK_CLIPDATA`（各 12 字节整包：8 头 + clipDataId）。
+ *
+ * 真客户端在**收到服务端 FORMAT_LIST 后、回执之前**会先锁住服务端数据：
+ * `UNLOCK(旧 id) → LOCK(新 id) → FORMAT_LIST_RESPONSE`。rdpclip 用这个序列
+ * 判断客户端"会按文件剪贴板的锁定语义取数据"，缺了它服务端可能认为客户端
+ * 还没准备好接收、于是不继续推后续内容。
+ */
+export function encodeLockClipdata(clipDataId: number): Buffer {
+  const w = new ByteWriter()
+  w.u32(clipDataId)
+  return encodeCliprdr(CLIPRDR_MSG.LOCK_CLIPDATA, 0, w.build())
+}
+
+export function encodeUnlockClipdata(clipDataId: number): Buffer {
+  const w = new ByteWriter()
+  w.u32(clipDataId)
+  return encodeCliprdr(CLIPRDR_MSG.UNLOCK_CLIPDATA, 0, w.build())
 }
 
 /** 解析 `CB_FORMAT_DATA_REQUEST` 的 formatId */
@@ -311,6 +350,10 @@ export class CliprdrChannel {
   /** 服务端声明过的能力位，原样回给它 */
   private capsFlags: number = CLIPRDR_CAPS_FLAG.USE_LONG_FORMAT_NAMES
   private lastSentText: string | null = null
+  /** 锁定语义用的 clipDataId（真客户端从 1 开始递增） */
+  private nextClipDataId = 0
+  /** 当前锁住的服务端数据 id；null = 未锁定 */
+  private lockedClipDataId: number | null = null
 
   constructor(events: CliprdrEvents) {
     this.events = events
@@ -358,7 +401,14 @@ export class CliprdrChannel {
         // 回一份**服务端声明过的**能力位：rdpclip 只在双方能力位"对得上"时才
         // 开启反向同步（远端→本地）。只回 0 的话它会收下我们的 FORMAT_LIST、
         // 也回 RESPONSE_OK，但会话里复制东西时永远不给我们发 FORMAT_LIST。
-        this.capsFlags = caps.flags
+        //
+        // 能力位**不能**整份回显服务端的 0x3E：真客户端在 caps 时刻只声明
+        // `USE_LONG_FORMAT_NAMES`（FreeRDP `xf_cliprdr_send_client_capabilities`
+        // 的初值是 CB_USE_LONG_FORMAT_NAMES，文件剪贴板那几位要等本地真的注册了
+        // 文件格式才会加；`CAN_LOCK_CLIPDATA` 更是被注释掉的）。跟着服务端回 0x3E
+        // 时 rdpclip 会认为我们是"文件剪贴板客户端"：它回 TEMP_DIRECTORY、
+        // ACK 我们的文本格式表，然后**再也不推任何 FORMAT_LIST**。
+        this.capsFlags = CLIPRDR_CAPS_FLAG.USE_LONG_FORMAT_NAMES
         this.longNames = (caps.flags & CLIPRDR_CAPS_FLAG.USE_LONG_FORMAT_NAMES) !== 0
         return
       }
@@ -375,7 +425,16 @@ export class CliprdrChannel {
       }
 
       case CLIPRDR_MSG.FORMAT_LIST: {
-        // 远端有新内容：先确认收到（不回这条，Windows 会一直重发）
+        // 真客户端的顺序：UNLOCK(旧) → LOCK(新) → FORMAT_LIST_RESPONSE。
+        // rdpclip 用这个序列确认客户端按锁定语义接收；缺了它服务端可能停在
+        // "刚广播了格式、客户端还没准备好"的状态，后续数据不再推进。
+        if (this.lockedClipDataId !== null) {
+          this.events.send(encodeUnlockClipdata(this.lockedClipDataId))
+          this.lockedClipDataId = null
+        }
+        this.nextClipDataId += 1
+        this.lockedClipDataId = this.nextClipDataId
+        this.events.send(encodeLockClipdata(this.lockedClipDataId))
         this.events.send(encodeFormatListResponse(true))
         this.serverFormats = parseFormatList(msg, this.longNames)
         const wanted = this.pickFormat()
@@ -407,6 +466,11 @@ export class CliprdrChannel {
 
       case CLIPRDR_MSG.FORMAT_DATA_RESPONSE: {
         this.pendingRequest = null
+        // 数据到手就解锁（与真客户端一致：锁定只覆盖"取数据"这段时间）
+        if (this.lockedClipDataId !== null) {
+          this.events.send(encodeUnlockClipdata(this.lockedClipDataId))
+          this.lockedClipDataId = null
+        }
         if ((msg.flags & CLIPRDR_FLAG.RESPONSE_FAIL) !== 0) return
         const text = decodeUnicodeText(msg.data)
         if (text.length > 0) this.events.remoteText(text)
@@ -433,8 +497,17 @@ export class CliprdrChannel {
     return null
   }
 
-  /** 本地能提供的格式列表：纯文本 + ANSI 文本兜底 */
+  /**
+   * 本地能提供的格式列表。
+   *
+   * 本地**没有文本**时必须发**空表**（`numFormats: 0`，整包 8 字节），而不是
+   * 省略这条消息、也不是发一张"声称有 UNICODETEXT"的空内容表。对齐真客户端
+   * （xfreerdp 在 `wlf_cliprdr_monitor_ready` 里本地剪贴板为空时发的就是 8 字节整包）：
+   * rdpclip 收到空表才知道"客户端当前没有内容可同步"，之后会话里的复制动作
+   * 才会转成 FORMAT_LIST 发过来。发非空表时它会回 RESPONSE_OK 然后**再无下文**。
+   */
   private formatListPdu(): Buffer {
+    if (this.localText.length === 0) return encodeFormatList([], this.longNames)
     const formats: CliprdrFormat[] = [{ id: CF.UNICODETEXT }, { id: CF.TEXT }]
     return encodeFormatList(formats, this.longNames)
   }
