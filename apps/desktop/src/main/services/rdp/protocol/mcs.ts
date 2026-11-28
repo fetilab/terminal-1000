@@ -234,6 +234,41 @@ export interface ChannelDef {
 }
 
 /**
+ * `CHANNEL_DEF.options`（[MS-RDPBCGR] 2.2.1.3.4）。
+ *
+ * `CHANNEL_OPTION_INITIALIZED` 是**必填**，而且是"沉默型"错误：不填它服务端
+ * 照样回 `ChannelJoinConfirm` 成功，但之后永远不往这条通道发任何数据。
+ * 现象是"通道明明加入成功，却一直等不到 MONITOR_READY / DVC CAPS"，
+ * 从客户端看跟"服务端不支持该通道"一模一样。
+ */
+export const CHANNEL_OPTION = {
+  INITIALIZED: 0x80000000,
+  ENCRYPT_RDP: 0x40000000,
+  ENCRYPT_SC: 0x20000000,
+  ENCRYPT_CS: 0x10000000,
+  COMPRESS_RDP: 0x00800000,
+  COMPRESS: 0x00400000,
+  SHOW_PROTOCOL: 0x00200000,
+} as const
+
+/**
+ * 两个静态通道的 flags 取真客户端（xfreerdp）的实测值。
+ *
+ * cliprdr = INITIALIZED|ENCRYPT_RDP|COMPRESS_RDP|SHOW_PROTOCOL
+ * drdynvc = INITIALIZED|ENCRYPT_RDP|COMPRESS_RDP
+ *
+ * 加密位在 TLS 会话里其实不起作用（整条链路已经加密），但服务端会拿它做
+ * "这条通道是不是按老规矩声明的" 判断，跟真客户端保持一致最省事。
+ */
+export const CHANNEL_FLAGS_CLIPRDR =
+  CHANNEL_OPTION.INITIALIZED |
+  CHANNEL_OPTION.ENCRYPT_RDP |
+  CHANNEL_OPTION.COMPRESS_RDP |
+  CHANNEL_OPTION.SHOW_PROTOCOL
+export const CHANNEL_FLAGS_DRDYNVC =
+  CHANNEL_OPTION.INITIALIZED | CHANNEL_OPTION.ENCRYPT_RDP | CHANNEL_OPTION.COMPRESS_RDP
+
+/**
  * CS_CORE（234 字节）。
  *
  * 字段顺序严格按 [MS-RDPBCGR] 2.2.1.3.2，少一个字段后面全部错位 ——

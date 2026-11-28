@@ -145,6 +145,28 @@ async function open(): Promise<Harness> {
   return h
 }
 
+/**
+ * 结束残留的桌面会话。
+ *
+ * 为什么要这一步：`rdpclip.exe` 只在**会话第一次被建立**时发 CLIP_CAPS +
+ * MONITOR_READY。重新连到一个已断开的旧会话时，它一个字节都不发 —— 服务端
+ * 静默、客户端只能干等，看起来像"剪贴板通道不通"，其实客户端没做错任何事
+ * （同一环境下 xfreerdp 重连第二次也一样哑）。
+ *
+ * 先 logoff 掉旧会话，下一次连接就会新建会话，rdpclip 随之重新初始化。
+ */
+function logoffDesktopSession(): void {
+  const id = process.env.T1000_RDP_WIN_SESSION ?? '1'
+  try {
+    ps(`logoff ${id} 2>$null; 'ok'`)
+  } catch {
+    /* 会话本来就不存在时 logoff 会返回非 0，忽略 */
+  }
+  // 给 TermService 一点时间把会话真正销毁，否则新连接还会挂到旧会话上
+  execFileSync('sleep', ['3'])
+}
+
+
 async function waitFor(fn: () => boolean, ms: number, what: string): Promise<void> {
   const deadline = Date.now() + ms
   while (Date.now() < deadline) {
@@ -152,6 +174,36 @@ async function waitFor(fn: () => boolean, ms: number, what: string): Promise<voi
     await sleep(150)
   }
   throw new Error(`等待超时：${what}（${String(ms)}ms）`)
+}
+
+/**
+ * 等一个条件成立，同时每 2 秒把"当前能力快照 + 状态流水"打到 stdout。
+ *
+ * 通道类问题（剪贴板/动态通道）失败时**必须**能看到这条流水：否则只有一句
+ * "通道未就绪"，既不知道是服务端没发、还是我们解析错了、还是根本没加入通道。
+ */
+async function waitForWithDiag(
+  fn: () => boolean,
+  ms: number,
+  what: string,
+  snapshot: () => unknown,
+  states: string[],
+): Promise<void> {
+  const deadline = Date.now() + ms
+  let last = 0
+  while (Date.now() < deadline) {
+    if (fn()) return
+    if (Date.now() - last > 2000) {
+      last = Date.now()
+      console.log(
+        `[rdp-win] 等 ${what}… ${JSON.stringify(snapshot())} states=${states.slice(-6).join(' | ')}`,
+      )
+    }
+    await sleep(150)
+  }
+  throw new Error(
+    `等待超时：${what}（${String(ms)}ms）；最后快照 ${JSON.stringify(snapshot())}；状态 ${states.join(' | ')}`,
+  )
 }
 
 d('RDP 真实 Windows 服务端', () => {
@@ -169,29 +221,65 @@ d('RDP 真实 Windows 服务端', () => {
     }
   }, 60_000)
 
-  it('剪贴板双向同步（真实 Windows 剪贴板）', async () => {
+  it('剪贴板 本地→远端（远端 Get-Clipboard 能读到我们的文本）', async () => {
+    logoffDesktopSession()
     const h = await open()
     try {
-      // 通道要等服务端发 MONITOR_READY，通常激活后几百毫秒
-      await waitFor(() => h.client.dynamicChannels.clipboard, 20_000, '剪贴板通道就绪')
-      const token = `T1000-R2L-${String(Date.now())}`
-
-      // ── 远端 → 本地 ──
-      const setOut = runInteractive(`Set-Clipboard -Value '${token}'; Get-Clipboard`, 'clip-set')
-      expect(setOut).toContain(token)
-      await waitFor(() => h.clipboard.includes(token), 20_000, '收到远端剪贴板')
-      console.log(`[rdp-win] 远端→本地 OK：${token}`)
-
-      // ── 本地 → 远端 ──
-      // 注意：Windows 只在"有人要粘贴"时才回请求数据。所以先声明，再让远端
-      // 主动读一次剪贴板 —— 读的动作会触发 rdpclip 向我们索取内容。
-      const token2 = `T1000-L2R-${String(Date.now())}`
-      expect(h.client.setClipboardText(token2)).toBe(true)
-      await sleep(500)
+      await waitForWithDiag(
+        () => h.client.dynamicChannels.clipboard,
+        20_000,
+        '剪贴板通道就绪',
+        () => h.client.dynamicChannels,
+        h.states,
+      )
+      // Windows 只在"有人要粘贴"时才回请求数据。所以先声明，再让远端主动读一次 ——
+      // 读的动作会触发 rdpclip 向我们索取内容（FORMAT_DATA_REQUEST）。
+      const token = `T1000-L2R-${String(Date.now())}`
+      expect(h.client.setClipboardText(token)).toBe(true)
+      await sleep(800)
       const getOut = runInteractive('Get-Clipboard', 'clip-get')
-      expect(getOut).toContain(token2)
-      console.log(`[rdp-win] 本地→远端 OK：${token2}`)
+      console.log(`[rdp-win] 远端读到：${getOut.slice(0, 80)}`)
+      expect(getOut).toContain(token)
+      console.log(`[rdp-win] 本地→远端 OK：${token}`)
+      expect(h.errors).toEqual([])
+      expect(h.client.currentState).toBe('active')
+    } finally {
+      h.client.close()
+    }
+  }, 120_000)
 
+  it('剪贴板 远端→本地（远端 Set-Clipboard 后我们收到事件）', async () => {
+    logoffDesktopSession()
+    const h = await open()
+    try {
+      await waitForWithDiag(
+        () => h.client.dynamicChannels.clipboard,
+        20_000,
+        '剪贴板通道就绪',
+        () => h.client.dynamicChannels,
+        h.states,
+      )
+      // 先动一下鼠标：真实用户总是先有输入。部分 Windows 版本在
+      // 会话没有收到过任何输入前不会把剪贴板变化转发给客户端。
+      h.client.mouseMove(20, 20)
+      h.client.mouseMove(60, 60)
+
+      const token = `T1000-R2L-${String(Date.now())}`
+      // 剪贴板内容属于"拥有它的进程"：PowerShell 一退出内容就可能失效，
+      // 所以让它在设置完之后**多活 3 秒**，rdpclip 才有机会把 FORMAT_LIST 发出来。
+      const setOut = runInteractive(
+        `Set-Clipboard -Value '${token}'; Start-Sleep -Seconds 3; Get-Clipboard`,
+        'clip-set',
+      )
+      expect(setOut).toContain(token)
+      await waitForWithDiag(
+        () => h.clipboard.includes(token),
+        20_000,
+        '收到远端剪贴板',
+        () => ({ got: h.clipboard.slice(-3) }),
+        h.states,
+      )
+      console.log(`[rdp-win] 远端→本地 OK：${token}`)
       expect(h.errors).toEqual([])
       expect(h.client.currentState).toBe('active')
     } finally {
@@ -202,7 +290,13 @@ d('RDP 真实 Windows 服务端', () => {
   it('DisplayControl 动态改分辨率', async () => {
     const h = await open()
     try {
-      await waitFor(() => h.client.dynamicChannels.display, 20_000, 'DisplayControl 通道就绪')
+      await waitForWithDiag(
+        () => h.client.dynamicChannels.display,
+        20_000,
+        'DisplayControl 通道就绪',
+        () => h.client.dynamicChannels,
+        h.states,
+      )
       const before = h.client.size
       const targetW = before.width === 1024 ? 1280 : 1024
       const targetH = before.height === 768 ? 800 : 768

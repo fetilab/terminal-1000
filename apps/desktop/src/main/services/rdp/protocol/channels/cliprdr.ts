@@ -110,36 +110,54 @@ export function encodeMonitorReady(): Buffer {
   return encodeCliprdr(CLIPRDR_MSG.MONITOR_READY, CLIPRDR_FLAG.RESPONSE_OK, Buffer.alloc(0))
 }
 
+/** `CB_CAPS_VERSION_1` / `CB_CAPS_VERSION_2`（长格式名从 v2 才有） */
+export const CLIPRDR_CAPS_VERSION = { V1: 1, V2: 2 } as const
+
 /**
- * `CB_CLIP_CAPS`：一个通用能力集（type=1、len=12、version=1、generalFlags）。
+ * `CB_CLIP_CAPS`：一个通用能力集（type=1、len=12、version、generalFlags）。
  *
- * 声明 `USE_LONG_FORMAT_NAMES` 之后，格式列表里每个条目后面要跟
- * NUL 结尾的 UTF-8 名称。不开的话就只能是 `CF_*` 标准号 —— 纯文本够用，
- * 但 HTML/RTF 这类注册格式就没法表达，所以默认开。
+ * `version` 要**跟着服务端走**：Windows 的 rdpclip 发 v2，客户端也回 v2。
+ * 只声明 v1 却带上 `USE_LONG_FORMAT_NAMES` 是自相矛盾的，服务端会按 v1 语义
+ * 忽略这个 flag，于是我们后面带名字的 FORMAT_LIST 会被判非法。
+ *
+ * 不开长格式名时只能表达 `CF_*` 标准号 —— 纯文本够用，但 HTML/RTF 这类
+ * 注册格式就没法表达，所以服务端允许时默认开。
  */
-export function encodeClientCaps(longFormatNames = true): Buffer {
+export function encodeClientCaps(
+  longFormatNames = true,
+  version: number = CLIPRDR_CAPS_VERSION.V2,
+  flags?: number,
+): Buffer {
   const w = new ByteWriter()
   w.u16(1) // cCapabilitiesSets
   w.u16(0) // pad
   w.u16(1) // capabilitySetType = CB_CAPSTYPE_GENERAL
   w.u16(12) // lengthCapability（含这 4 字节）
-  w.u32(1) // versionCode = CB_CAPS_VERSION_1
-  w.u32(longFormatNames ? CLIPRDR_CAPS_FLAG.USE_LONG_FORMAT_NAMES : 0)
+  w.u32(version) // versionCode
+  const general = flags ?? (longFormatNames ? CLIPRDR_CAPS_FLAG.USE_LONG_FORMAT_NAMES : 0)
+  w.u32(general)
   return encodeCliprdr(CLIPRDR_MSG.CLIP_CAPS, 0, w.build())
 }
 
-/** 解析服务端的 `CB_CLIP_CAPS`，返回其 generalFlags（解析不出就返回 0） */
-export function parseServerCaps(msg: CliprdrMessage): number {
+/** 服务端能力集里我们关心的两位 */
+export interface ServerCaps {
+  version: number
+  flags: number
+}
+
+/** 解析服务端的 `CB_CLIP_CAPS`（解析不出就返回 v1 + 无特性） */
+export function parseServerCaps(msg: CliprdrMessage): ServerCaps {
+  const none: ServerCaps = { version: CLIPRDR_CAPS_VERSION.V1, flags: 0 }
   const r = new ByteReader(msg.data)
-  if (r.remaining < 4) return 0
+  if (r.remaining < 4) return none
   r.u16() // cCapabilitiesSets
   r.u16() // pad
-  if (r.remaining < 8) return 0
+  if (r.remaining < 8) return none
   const type = r.u16()
   const len = r.u16()
-  if (type !== 1 || len < 8 || r.remaining < 8) return 0
-  r.u32() // versionCode
-  return r.u32()
+  if (type !== 1 || len < 8 || r.remaining < 8) return none
+  const version = r.u32()
+  return { version, flags: r.u32() }
 }
 
 export interface CliprdrFormat {
@@ -288,6 +306,10 @@ export class CliprdrChannel {
   /** 已经在等数据的 formatId（避免重复请求造成风暴） */
   private pendingRequest: number | null = null
   private ready = false
+  /** 能力集版本：默认 2（Windows 的 rdpclip 也是 v2） */
+  private capsVersion: number = CLIPRDR_CAPS_VERSION.V2
+  /** 服务端声明过的能力位，原样回给它 */
+  private capsFlags: number = CLIPRDR_CAPS_FLAG.USE_LONG_FORMAT_NAMES
   private lastSentText: string | null = null
 
   constructor(events: CliprdrEvents) {
@@ -305,9 +327,11 @@ export class CliprdrChannel {
 
   /** 进程内剪贴板变了：向远端声明一次格式列表 */
   setLocalText(text: string): void {
+    // 通道还没就绪时也要**记住**内容：用户很可能在连接建立前就复制了东西，
+    // 那时丢掉的话，服务端来要数据时我们只能回空串。
+    this.localText = text
     if (!this.ready) return
     if (text === this.lastSentText) return
-    this.localText = text
     this.lastSentText = text
     this.events.send(this.formatListPdu())
   }
@@ -318,18 +342,35 @@ export class CliprdrChannel {
     if (!msg) return
 
     switch (msg.msgType) {
-      case CLIPRDR_MSG.MONITOR_READY: {
-        this.ready = true
-        // 顺序不能反：先声明能力集，再声明格式列表。反了服务端会按"没有长格式名"
-        // 解析我们的 FORMAT_LIST，然后因为多出来的名字字节判非法并关闭通道。
-        this.events.send(encodeClientCaps(true))
-        this.events.send(this.formatListPdu())
+      case CLIPRDR_MSG.CLIP_CAPS: {
+        // 只记下服务端的能力集版本，**不在这里回**。
+        //
+        // 真客户端的时序是：收到 MONITOR_READY 时才依次发 CLIENT_CAPS + FORMAT_LIST
+        // （FreeRDP `wlf_cliprdr_monitor_ready` 就是这样）。提前单独发 CAPS 时
+        // Windows 的 rdpclip 会收下但不再往下走 —— 之后它对我们的 FORMAT_LIST
+        // 一声不响，两边剪贴板都哑掉，而且没有任何错误码。
+        //
+        // 我们**不**声明 `USE_LONG_FORMAT_NAMES`：纯文本只用 CF_UNICODETEXT(13)
+        // / CF_TEXT(1) 这两个标准号，长格式名带不来任何好处，却要求 FORMAT_LIST
+        // 的每个条目后面都跟一个 NUL 结尾字符串 —— 少一个服务端就整表错位。
+        const caps = parseServerCaps(msg)
+        this.capsVersion = Math.min(caps.version, CLIPRDR_CAPS_VERSION.V2)
+        // 回一份**服务端声明过的**能力位：rdpclip 只在双方能力位"对得上"时才
+        // 开启反向同步（远端→本地）。只回 0 的话它会收下我们的 FORMAT_LIST、
+        // 也回 RESPONSE_OK，但会话里复制东西时永远不给我们发 FORMAT_LIST。
+        this.capsFlags = caps.flags
+        this.longNames = (caps.flags & CLIPRDR_CAPS_FLAG.USE_LONG_FORMAT_NAMES) !== 0
         return
       }
 
-      case CLIPRDR_MSG.CLIP_CAPS: {
-        const flags = parseServerCaps(msg)
-        this.longNames = (flags & CLIPRDR_CAPS_FLAG.USE_LONG_FORMAT_NAMES) !== 0
+      case CLIPRDR_MSG.MONITOR_READY: {
+        this.ready = true
+        this.events.send(encodeClientCaps(this.longNames, this.capsVersion, this.capsFlags))
+        // 必须发一条 FORMAT_LIST 把握手走完（内容可以是空的）：
+        // rdpclip 收到它、回 RESPONSE_OK 之后才认为客户端"剪贴板就绪"，
+        // 之后会话里的复制动作才会转成 FORMAT_LIST 发给我们。
+        this.events.send(this.formatListPdu())
+        this.lastSentText = this.localText
         return
       }
 

@@ -31,6 +31,9 @@
 import { connect as netConnect, type Socket } from 'node:net'
 import { connect as tlsConnect, type TLSSocket } from 'node:tls'
 import {
+  CHANNEL_FLAGS_CLIPRDR,
+  CHANNEL_FLAGS_DRDYNVC,
+  CHANNEL_OPTION,
   PROTOCOL,
   encodeAttachUserRequest,
   encodeChannelJoinRequest,
@@ -148,6 +151,36 @@ const DISPLAY_CONTROL_CHANNEL = 'Microsoft::Windows::RDS::DisplayControl'
 /** DVC 创建失败的状态码（`STATUS_OBJECT_NAME_NOT_FOUND`），服务端见到就不再等 */
 const DVC_STATUS_NO_LISTENER = 0xc0000225
 
+/**
+ * 静态虚拟通道数据块头（[MS-RDPBCGR] 2.2.6.1）：`length(u32) | flags(u32)`。
+ *
+ * 这两个字段是**必须**的 —— 少写时服务端把 `length` 当成真长度、把通道报文
+ * 的前几个字节当 flags，然后一直等一个不会来的数据块，整条通道静默失效。
+ */
+const CHANNEL_PDU_HEADER_SIZE = 8
+/** 分片标志：首片 */
+const CHANNEL_FLAG_FIRST = 0x00000001
+/** 分片标志：末片 */
+const CHANNEL_FLAG_LAST = 0x00000002
+/**
+ * 数据块里带着 `CHANNEL_PDU_HEADER` —— 只有通道协商时声明了
+ * `CHANNEL_OPTION_SHOW_PROTOCOL` 才需要置位，置位要**跟着协商走**
+ * （FreeRDP `freerdp_channel_send` 里就是这么判的）。
+ */
+const CHANNEL_FLAG_SHOW_PROTOCOL = 0x00000010
+
+/** 给通道报文套上 `CHANNEL_PDU_HEADER` */
+function wrapChannelPdu(payload: Buffer, first: boolean, last: boolean, showProtocol: boolean): Buffer {
+  const head = Buffer.alloc(CHANNEL_PDU_HEADER_SIZE)
+  head.writeUInt32LE(payload.length, 0)
+  let flags = 0
+  if (first) flags |= CHANNEL_FLAG_FIRST
+  if (last) flags |= CHANNEL_FLAG_LAST
+  if (showProtocol) flags |= CHANNEL_FLAG_SHOW_PROTOCOL
+  head.writeUInt32LE(flags >>> 0, 4)
+  return Buffer.concat([head, payload])
+}
+
 /** 十六进制转储（每个字节两位、空格分隔；默认最多 512 字节，可指定上限） */
 function hexDump(b: Buffer, max = 512): string {
   return b.subarray(0, max).toString('hex').replace(/(..)/g, '$1 ').trim()
@@ -258,6 +291,12 @@ export class RdpClient {
   private displayCaps: DisplayControlCaps = DEFAULT_DISPLAY_CAPS
   /** 分片累积：channelId → 已收到的片段 */
   private dvcFragments = new Map<number, { chunks: Buffer[]; total: number }>()
+  /** 虚拟通道层的分片累积（channelId → 已收到的块），与 DVC 自身的分片是两层 */
+  private chanParts = new Map<number, Buffer[]>()
+  /** 是否已经完成过一次激活（反应激活的判据） */
+  private everActive = false
+  /** 协商时声明了 `CHANNEL_OPTION_SHOW_PROTOCOL` 的通道号（发送时要带对应标志） */
+  private showProtocolChannels = new Set<number>()
 
   constructor(opts: RdpClientOptions, events: Partial<RdpClientEvents> = {}) {
     this.opts = opts
@@ -436,8 +475,10 @@ export class RdpClient {
   private async startMcs(): Promise<void> {
     this.setState('mcs')
     const channels: ChannelDef[] = []
-    if (this.opts.clipboard !== false) channels.push({ name: 'cliprdr' })
-    channels.push({ name: 'drdynvc' })
+    if (this.opts.clipboard !== false) {
+      channels.push({ name: 'cliprdr', options: CHANNEL_FLAGS_CLIPRDR })
+    }
+    channels.push({ name: 'drdynvc', options: CHANNEL_FLAGS_DRDYNVC })
 
     this.write(
       encodeMcsConnectInitial({
@@ -487,8 +528,14 @@ export class RdpClient {
       try {
         await this.joinChannel(id)
         this.channelIds.set(def.name, id)
-      } catch {
-        /* 增强通道失败不影响主流程 */
+        if (((def.options ?? 0) & CHANNEL_OPTION.SHOW_PROTOCOL) !== 0) {
+          this.showProtocolChannels.add(id)
+        }
+      } catch (e) {
+        // 增强通道失败不影响主流程，但**必须留痕**：静默吞掉的话，
+        // 后面就只剩"剪贴板/分辨率一直不就绪"这种没有因果的怪现象。
+        this.logUnknown(`join-${def.name}-failed`, id)
+        void e
       }
     }
 
@@ -549,7 +596,8 @@ export class RdpClient {
   private onDemandActive(capsBuf: Buffer, shareId: number): void {
     // 反应激活（服务端改了分辨率、或我们从最小化恢复）会再来一次完整流程：
     // Deactivate-All → Demand Active → 客户端 Confirm Active + 四个 finalization PDU。
-    const reactivation = this.state === 'active'
+    // 判据用"是否已经激活过"，不能用当前 state —— Deactivate-All 会先把它改回 'activation'。
+    const reactivation = this.everActive
     this.shareId = shareId
     const caps = parseServerCapabilities(capsBuf)
     this.serverCaps = caps
@@ -584,11 +632,12 @@ export class RdpClient {
       caps,
     })
     this.activationSettlingUntil = Date.now() + 300
-    if (reactivation) {
-      // 反应激活后必须重新进入运行态并请服务端整屏重画，否则画面停在旧尺寸上
-      this.setState('active')
-      this.armRefresh()
-    }
+    // 反应激活（改分辨率、切回标签页）必须**重新进入运行态**：
+    // Deactivate-All 已经先把状态退回 'activation'，如果这里只在
+    // `state === 'active'` 时才恢复，就会永久卡在 activation —— 输入和刷新全被拦。
+    this.everActive = true
+    this.setState('active')
+    if (reactivation) this.armRefresh()
     const resolve = this.activationResolve
     this.activationResolve = null
     this.activationReject = null
@@ -754,11 +803,66 @@ export class RdpClient {
   /**
    * 往虚拟通道里写数据。
    *
-   * 虚拟通道的 userData **没有** Share Control/Data Header，也没有 security header
-   * （TLS 已经整条加密了），直接就是通道自己的报文 —— 与全局通道的处理完全不同。
+   * 静态虚拟通道的 userData **一定**以 8 字节 `CHANNEL_PDU_HEADER` 开头
+   * （[MS-RDPBCGR] 2.2.6.1）：
+   * ```
+   * length (u32)  —— 后面数据块的字节数
+   * flags  (u32)  —— FIRST(0x1) | LAST(0x2) | SHOW_PROTOCOL(0x10) …
+   * ```
+   * 没有 Share Control/Data Header，也没有 security header（TLS 已整条加密）。
+   *
+   * 早期这里直接把通道报文当 userData 发：长度字段被服务端当成 `length=0x12`、
+   * flags 当成 `0x03000000`，于是它一直等一个永远不会来的 18 字节数据块 ——
+   * 我们的 DVC CAPS 应答和 CLIPRDR 报文**全部被静默丢弃**。
    */
   private sendChannelData(channelId: number, payload: Buffer): void {
-    this.write(encodeSendData(this.userId, channelId, payload))
+    const showProtocol = this.showProtocolChannels.has(channelId)
+    const MAX_CHUNK = 1600 - CHANNEL_PDU_HEADER_SIZE
+    if (payload.length <= MAX_CHUNK) {
+      this.write(
+        encodeSendData(
+          this.userId,
+          channelId,
+          wrapChannelPdu(payload, true, true, showProtocol),
+        ),
+      )
+      return
+    }
+    // 超过一个通道块就分片：首片带 FIRST，末片带 LAST，中间两片都不带。
+    for (let off = 0; off < payload.length; off += MAX_CHUNK) {
+      const end = Math.min(off + MAX_CHUNK, payload.length)
+      this.write(
+        encodeSendData(
+          this.userId,
+          channelId,
+          wrapChannelPdu(payload.subarray(off, end), off === 0, end === payload.length, showProtocol),
+        ),
+      )
+    }
+  }
+
+  /**
+   * 虚拟通道入站：先剥掉 `CHANNEL_PDU_HEADER`，多片时按 FIRST/LAST 拼回来。
+   *
+   * 返回 null 表示"还没收全"，调用方直接返回即可。
+   */
+  private takeChannelPayload(channelId: number, raw: Buffer): Buffer | null {
+    if (raw.length < CHANNEL_PDU_HEADER_SIZE) return null
+    const length = raw.readUInt32LE(0)
+    const flags = raw.readUInt32LE(4)
+    const avail = raw.length - CHANNEL_PDU_HEADER_SIZE
+    // length 理论上等于 avail；服务端偶尔给整 1600 的块时可能对不上，取小的那个
+    const chunk = raw.subarray(CHANNEL_PDU_HEADER_SIZE, CHANNEL_PDU_HEADER_SIZE + Math.min(length, avail))
+    const first = (flags & CHANNEL_FLAG_FIRST) !== 0
+    const last = (flags & CHANNEL_FLAG_LAST) !== 0
+    if (first) this.chanParts.delete(channelId)
+    if (first && last) return chunk
+    const parts = this.chanParts.get(channelId) ?? []
+    parts.push(chunk)
+    this.chanParts.set(channelId, parts)
+    if (!last) return null
+    this.chanParts.delete(channelId)
+    return Buffer.concat(parts)
   }
 
   private sendDvc(payload: Buffer): void {
@@ -773,9 +877,26 @@ export class RdpClient {
    * 判别依据只有 `channelId`：全局通道走 Share 解析，其余按通道名分派。
    * 未知通道直接丢弃 —— 服务端偶尔会在我们拒绝过的通道上继续发数据。
    */
-  private dispatchChannel(channelId: number, payload: Buffer): void {
+  private dispatchChannel(channelId: number, raw: Buffer): void {
+    if (this.opts.wireDump === true) {
+      process.stderr.write(
+        `[vchan] id=${String(channelId)} clip=${String(this.channelIds.get('cliprdr'))} dvc=${String(this.channelIds.get('drdynvc'))} len=${String(raw.length)} head=${raw.subarray(0, 24).toString('hex')}\n`,
+      )
+    }
+    const payload = this.takeChannelPayload(channelId, raw)
+    if (payload === null) return
+    if (this.opts.wireDump === true) {
+      process.stderr.write(
+        `[vchan]   payload=${String(payload.length)} ${payload.subarray(0, 16).toString('hex')}\n`,
+      )
+    }
     const clip = this.channelIds.get('cliprdr')
     if (clip !== undefined && channelId === clip) {
+      if (this.opts.wireDump === true) {
+        process.stderr.write(
+          `[clip] msg=0x${payload.readUInt16LE(0).toString(16)} flags=0x${payload.readUInt16LE(2).toString(16)} dataLen=${String(payload.readUInt32LE(4))} ready=${String(this.cliprdr?.isReady)}\n`,
+        )
+      }
       try {
         this.cliprdr?.handle(payload)
       } catch (e) {

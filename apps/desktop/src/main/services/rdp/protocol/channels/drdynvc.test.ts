@@ -80,8 +80,10 @@ describe('DRDYNVC 客户端报文', () => {
   it('能力应答：0x50 + pad + version（v1 不带配额）', () => {
     const v1 = encodeCapsResponse(1)
     expect([...v1]).toEqual([0x50, 0x00, 0x01, 0x00])
+    // 响应恒为 4 字节：**没有** PriorityCharge 配额（那是 CAPS_REQ 才有的字段）。
+    // 多写 8 字节会让服务端读完 4 字节后把剩下的当下一帧，drdynvc 流整体错位。
     const v3 = encodeCapsResponse(3)
-    expect(v3.length).toBe(4 + 8) // 4 个 u16 配额
+    expect(v3.length).toBe(4)
     expect(v3.readUInt16LE(2)).toBe(3)
   })
 

@@ -116,15 +116,20 @@ export function parseDrdynvc(payload: Buffer): DvcPdu | null {
   }
 }
 
-/** `DYNVC_CAPS_RSP`：pad + version（版本 ≥ 2 时追加 4 个优先级配额的 u16） */
+/**
+ * `DYNVC_CAPS_RSP`：**只有 4 字节** —— `header(0x50) + pad + version(u16)`。
+ *
+ * 这里有个反直觉的点：`DYNVC_CAPS_REQ`（服务端→客户端）在版本 ≥2 时后面跟
+ * 4 个 `PriorityCharge` 配额，**但响应里没有**。我们早期"对称地"也写了 8 字节配额，
+ * 服务端读完前 4 字节就把剩下的当下一帧，于是 drdynvc 流整体错位 ——
+ * 表现是"DVC 协商成功但永远收不到 CREATE"，分辨率通道因此一直不就绪。
+ * 对照 FreeRDP `drdynvc_send_capability_response`（`StreamPool_Take(pool, 4)`）。
+ */
 export function encodeCapsResponse(version: number): Buffer {
   const w = new ByteWriter()
   w.u8(DVC_CMD.CAPS << 4) // sp=0, cbId=0
   w.u8(0) // pad，必须 0
   w.u16(version)
-  if (version >= 2) {
-    for (let i = 0; i < 4; i += 1) w.u16(0)
-  }
   return w.build()
 }
 

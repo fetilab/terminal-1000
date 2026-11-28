@@ -54,8 +54,16 @@ describe('CLIPRDR 报文编解码', () => {
     expect(pdu.readUInt16LE(10)).toBe(0) // pad
     expect(pdu.readUInt16LE(12)).toBe(1) // CB_CAPSTYPE_GENERAL
     expect(pdu.readUInt16LE(14)).toBe(12) // lengthCapability
-    expect(pdu.readUInt32LE(16)).toBe(1) // versionCode
+    // 默认跟 Windows 的 rdpclip 对齐：v2（长格式名从 v2 才有，声明 v1 却带
+    // USE_LONG_FORMAT_NAMES 是自相矛盾的）
+    expect(pdu.readUInt32LE(16)).toBe(2) // versionCode = CB_CAPS_VERSION_2
     expect(pdu.readUInt32LE(20)).toBe(0x0002) // USE_LONG_FORMAT_NAMES
+  })
+
+  it('能力集：服务端只支持 v1 时降到 v1 且不带长格式名', () => {
+    const pdu = encodeClientCaps(false, 1)
+    expect(pdu.readUInt32LE(16)).toBe(1)
+    expect(pdu.readUInt32LE(20)).toBe(0)
   })
 
   it('格式列表带长名字可以原样读回', () => {
