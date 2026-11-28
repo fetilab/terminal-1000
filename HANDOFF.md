@@ -1,7 +1,11 @@
 # terminal-1000 会话交接
 
 面向接手本项目的下一个 agent 会话。读完这一份即可继续，不必回溯历史对话。
-最后更新：2026-11-21
+最后更新：2026-11-28
+
+> **子系统专用交接**：RDP 已改成自研协议栈（不再依赖外部 `xfreerdp` 进程），
+> 细节、已打通的字节级结论、以及唯一剩下的剪贴板问题，见
+> [`docs/RDP-HANDOFF.md`](docs/RDP-HANDOFF.md)。碰 RDP 前请先读那一份。
 
 ---
 
@@ -155,8 +159,9 @@ SFTP 浏览器（多选/批量/chmod 对话框/书签/**树/列表双视图**）
 - 已发布 v0.1.1（六包安装件，见 GitHub Releases）；注意 AppImage 107MB 略超 100MiB 预算
 
 ### 2026-11-18 会话新增（4 项任务全绿，提交 8f3d2aa..86d1937）
-- **task-35 关闭**：`apps/desktop/test-fixtures/` 进程内 RFB 3.8 服务端 + 假 FreeRDP 客户端夹具；
-  VNC 11 项 + RDP 10 项夹具测试默认运行（真机门控保留）。DES 期望值由 PyCryptodome 独立算出。
+- **task-35 关闭**：`apps/desktop/test-fixtures/` 进程内 RFB 3.8 服务端；
+  VNC 11 项夹具测试默认运行（真机门控保留）。DES 期望值由 PyCryptodome 独立算出。
+  （原来的"假 FreeRDP 客户端"夹具已在 RDP 自研改造中删除，见 `docs/RDP-HANDOFF.md`）
 - **task-37 关闭**：`classifySyncError`/`formatFingerprint` 拆到 `syncError.ts` 并补 8 项单测；
   删除从错误文案正则抠指纹的兜底；acceptance 新增 **S21**（真起两台不同身份 TSC/1 服务端 →
   钉扎 A 指向 B → 真实 UI 登录 → 断言常驻中间人告警含 expected/actual 且未误判）。
@@ -188,7 +193,7 @@ SFTP 浏览器（多选/批量/chmod 对话框/书签/**树/列表双视图**）
   带 `%post` 的 update-alternatives 链接脚本）、`terminal-1000-0.1.2.pacman`（91.6 MiB）。
   验证：`rpm -qip` / `rpm -qp --scripts` / `bsdtar -tf`。
 | P2 记账本 | 方向 A（spec 未细化，做之前先与用户对齐） |
-| VNC / RDP 真机交互 | 夹具端到端已覆盖协议层；真实 tigervnc/xrdp 的真机门控测试保留（需外部机器，用户曾授权临时装 .187） |
+| VNC / RDP 真机交互 | VNC 用进程内 RFB 夹具覆盖协议层，真实 tigervnc/xrdp 门控测试保留；RDP 已改自研栈并在真 Windows 上验证（见 `docs/RDP-HANDOFF.md`，剪贴板待收尾） |
 
 ### 4 项 SKIP 的验收条目
 见 `apps/desktop/scripts/acceptance.mjs` 中 `record(..., 'SKIP', ...)` 的位置（密码生成器[7]、
