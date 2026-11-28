@@ -1368,6 +1368,18 @@ export default function SftpBrowser({ sessionId, title }: SftpBrowserProps): Rea
           }}
         />
 
+        {/* 顶栏视图开关：列表/树。与「⋯」浮层里的同名开关是同一状态的两个入口 ——
+            顶栏这个负责"一眼看见当前视图"，浮层那个和「显示隐藏文件」一起调。 */}
+        <div className="sftp-top__view" data-testid="sftp-view-switch">
+          <Switch
+            size="sm"
+            checked={viewMode === 'tree'}
+            onChange={(next) => switchView(next ? 'tree' : 'list')}
+            label="树视图"
+          />
+          <span className="sftp-top__view-cap">树视图</span>
+        </div>
+
         <div className="sftp-top__more">
           <IconButton
             icon="more"

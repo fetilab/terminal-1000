@@ -70,15 +70,14 @@
 /* 文件栏（左）：与终端并存而非互换；SftpBrowser 根是 .sftp-root，这里约束它的外框 */
 .term-files {
   display: flex;
-  /* 宽度由内联 style 提供（可拖动）；这里只管"不参与弹性分配"与最小可用宽度 */
+  /* 宽度与上限都由内联 style 提供（TerminalWorkspace 的预算计算）；
+     这里只管"不参与弹性分配"与最小可用宽度。
+     ⚠️ 不要在这里写 max-width 百分比：46% 的硬上限会与 Splitter 自己的 max 打架
+     （1600 窗口工作区 1294px 时，拖到 760 实际只能显示约 595），
+     而且监控栏打开时它并不能保证终端最小值 —— 上限与下限统一由预算算出。 */
   flex: 0 0 auto;
   min-width: 0;
   min-height: 0;
-  /* 硬上限：内联宽度是用户拖出来的绝对值，在窄窗口（平板横屏、开了软键盘）
-     会把终端挤到只剩两三百像素。JS 那套按比例收缩依赖实测宽度，
-     窗口尺寸在挂载后才变化时它拿不到新值（k 恒为 1，等于没收缩）。
-     这一条与 JS 无关，永远保证终端至少拿到一半以上。 */
-  max-width: 46%;
   border-right: 1px solid var(--t1000-border);
   background: var(--t1000-bg-panel);
 }

@@ -14,7 +14,7 @@
  * 重新可见时会强制重新 fit。
  */
 
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { Badge, EmptyState, Loading } from '../../components/Feedback'
 import { Button, IconButton } from '../../components/Button'
 import { Icon } from '../../components/Icon'
@@ -103,23 +103,35 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
   /**
    * 工作区可用宽度。
    *
-   * 记住的栏宽在窗口变窄后可能把终端挤成一条缝（实测 1080px 窗口 + 文件栏 560 +
-   * 监控 320 → 终端只剩约 90px，xterm 直接竖排断字）。所以按可用宽度**等比缩放**
-   * 两侧栏，始终给终端留 PANES_MIN：空间够时缩放系数为 1，宽度与用户拖的完全一致。
+   * 为什么用**回调 ref + 依赖 ref 的 layout effect**，而不是 `useRef` + `useEffect([])`：
+   * 还没有会话时组件在下面提前 return，`.term-workspace` 根本没渲染，那个 effect
+   * 会拿着 null 直接退出且永不重跑 —— 实测后果是 wsWidth 恒为 0，"按可用宽度等比
+   * 缩放"整段失效（1280 窗口 + 记住的文件栏 540 + 监控 320 会把终端挤到 196px）。
+   * 回调 ref 在节点真正挂载/卸载时才被调用，正好是开始观测的时机。
+   *
+   * 记住的栏宽在窗口变窄后可能把终端挤成一条缝，所以按可用宽度**等比缩放**
+   * 两侧栏，始终给终端留 PANES_MIN；空间够时缩放系数为 1，宽度与用户拖的完全一致。
    */
-  const wsRef = useRef<HTMLDivElement>(null)
+  const [wsEl, setWsEl] = useState<HTMLDivElement | null>(null)
   const [wsWidth, setWsWidth] = useState(0)
   const PANES_MIN = 320
-  useEffect(() => {
-    const el = wsRef.current
-    if (!el) return
-    const ro = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect.width ?? 0
-      setWsWidth(Math.round(w))
-    })
-    ro.observe(el)
-    return () => ro.disconnect()
-  }, [])
+  /** `.t-splitter` 的 flex-basis；预算里必须扣掉，否则终端会比 PANES_MIN 少 10px */
+  const SPLITTER_W = 5
+
+  useLayoutEffect(() => {
+    if (!wsEl) return
+    const measure = (): void => setWsWidth(Math.round(wsEl.getBoundingClientRect().width))
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(wsEl)
+    // 窗口/设备度量变化时 ResizeObserver 不保证回调（本机 Xvfb 下实测漏过一次）：
+    // window resize 是同一事实的第二个来源，重复测量没有副作用。
+    window.addEventListener('resize', measure)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', measure)
+    }
+  }, [wsEl])
 
   const active = tabs.find((t) => t.tabId === activeTabId) ?? null
   /** 当前标签所属的广播组（没有则不在任何组里） */
@@ -185,10 +197,14 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
    *
    * - 窗口够宽（主流 1440+）：缩放系数为 1，用的就是用户拖出来的宽度；
    * - 窗口变窄：三栏按比例一起收，但每栏有硬下限，终端永远保住 PANES_MIN；
-   * - 拖动上限 `*MaxDrag` 由「预算 - 其它栏」算出，因此拖到头就是真到头，
-   *   不会出现"往右拖反而变窄"（那样看起来像 bug）。
+   * - 拖动上限 `*Max` 由「预算 - 其它栏」算出，因此拖到头就是真到头，
+   *   不会出现"往右拖反而变窄"（那样看起来像 bug）；
+   * - 分隔条自身也占宽度（每个 5px），预算里扣掉它，终端才真能拿到 PANES_MIN。
    */
-  const budget = wsWidth > 0 ? Math.max(0, wsWidth - PANES_MIN) : Number.POSITIVE_INFINITY
+  const splitterCount = (showQuick ? 1 : 0) + (showFiles ? 1 : 0) + (showMonitor ? 1 : 0)
+  const budget = wsWidth > 0
+    ? Math.max(0, wsWidth - PANES_MIN - splitterCount * SPLITTER_W)
+    : Number.POSITIVE_INFINITY
   const want = (showQuick ? quickW.width : 0) + (showFiles ? filesW.width : 0) + (showMonitor ? monitorW.width : 0)
   const k = budget !== Number.POSITIVE_INFINITY && want > budget && want > 0 ? budget / want : 1
   const effQuick = showQuick ? Math.max(150, Math.round(quickW.width * k)) : 0
@@ -411,11 +427,11 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
         </div>
       ) : null}
 
-      <div className="term-workspace" ref={wsRef}>
+      <div className="term-workspace" ref={setWsEl}>
         {/* 快速命令：终端自己的左栏（spec §6 的位置） */}
         {showQuick ? (
           <>
-            <aside className="term-quickcmd" style={{ width: effQuick }} aria-label="快速命令">
+            <aside className="term-quickcmd" style={{ width: effQuick, maxWidth: quickMax }} aria-label="快速命令">
               <Suspense fallback={<Loading text="载入快速命令…" />}>
                 <QuickCommandPanel />
               </Suspense>
@@ -434,7 +450,7 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
         {/* 文件栏（左）：与会话并存而非互换 —— ssh 用真 sftp，local 用本地后端（见 sftp 域） */}
         {showFiles ? (
           <>
-            <aside className="term-files" style={{ width: effFiles }} aria-label="文件浏览">
+            <aside className="term-files" style={{ width: effFiles, maxWidth: filesMax }} aria-label="文件浏览">
               <Suspense fallback={<Loading text="正在载入文件浏览器…" />}>
                 <SftpBrowser sessionId={mono.sessionId} title={mono.title} />
               </Suspense>
@@ -509,7 +525,7 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
               label="拖动调整监控栏宽度"
             />
             {/* 外框只负责定宽：MonitorPanel 自己的根节点是 flex:0 0 320px，这里让它填满外框 */}
-            <div className="term-monitor" style={{ width: effMonitor }}>
+            <div className="term-monitor" style={{ width: effMonitor, maxWidth: monitorMax }}>
               <Suspense fallback={<div className="monitor"><Loading text="正在载入监控面板…" /></div>}>
                 <MonitorPanel
                   sessionId={mono.sessionId}

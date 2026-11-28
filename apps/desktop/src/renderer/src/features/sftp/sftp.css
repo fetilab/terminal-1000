@@ -36,6 +36,25 @@
   height: 24px;
 }
 
+/* 顶栏视图开关（列表/树）。
+ * 文字固定写「树视图」，开关的 on/off 就是"是否在树视图" —— 与系统设置里
+ * switch + label 的读法一致；与「⋯」浮层里的同名开关共享同一个 viewMode。 */
+.sftp-top__view {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  margin-left: 2px;
+}
+
+.sftp-top__view-cap {
+  font-size: 11px;
+  line-height: 1;
+  color: var(--t1000-fg-muted);
+  white-space: nowrap;
+  user-select: none;
+}
+
 /* 面包屑：不再单独占一行，而是工具条里的弹性区 */
 .sftp-crumbs {
   display: flex;
@@ -709,6 +728,14 @@
 
   .sftp-head > :nth-child(n + 3),
   .sftp-row > :nth-child(n + 3) {
+    display: none;
+  }
+}
+
+/* 极窄面板先牺牲顶栏视图开关（「⋯」浮层里仍可切），保住面包屑可读。
+   阈值 340：1280 窗口 + 三栏全开时文件栏约 366px，那个宽度必须还看得见开关。 */
+@container (max-width: 340px) {
+  .sftp-top__view {
     display: none;
   }
 }
