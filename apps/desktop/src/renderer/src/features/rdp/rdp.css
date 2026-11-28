@@ -1,0 +1,46 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 terminal-1000 contributors */
+
+.rdp {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.rdp-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  place-items: center;
+  background: var(--t1000-bg-sunken);
+}
+
+.rdp-canvas {
+  display: block;
+  outline: none;
+  background: #000;
+  /* 画布尺寸 = 远端桌面尺寸（原尺寸），显示缩放交给 CSS：
+     这样 putImageData / drawImage 的坐标与远端完全一致，不用到处换算缩放 */
+  image-rendering: pixelated;
+}
+
+.rdp-canvas--hidden {
+  visibility: hidden;
+}
+
+.rdp-canvas:focus {
+  outline: 2px solid var(--t1000-accent);
+  outline-offset: -2px;
+}
+
+.rdp-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--t1000-bg-sunken) 92%, transparent);
+}

@@ -2,541 +2,544 @@
 // Copyright (C) 2026 terminal-1000 contributors
 
 /**
- * rdp 域：**务实方案** —— 调用系统 FreeRDP，而不是自研 RDP 渲染器。
+ * rdp 域：自研 RDP 客户端（协议级，不依赖任何外部可执行文件）。
  *
- * ## 与"把画面嵌进窗口"方案的边界（有意取舍，不要假装等价）
- * 部分商业客户端用**自研原生模块**把远端画面**嵌进自己的窗口**，因此是"同一窗口内的标签页"。
- * 我们**拉起外部进程**（`xfreerdp`），画面出现在**它自己的独立窗口**里：
- * - 能做到：连接、参数映射、剪贴板、动态分辨率、退出状态如实上报
- * - 做不到：把画面嵌进我们的窗口、与终端做分屏、统一主题
- * 自研 RDP 渲染器（协议栈 + 位图解码 + 输入代理 + 剪贴板通道）成本极高，
- * 这里明确选择"可用优先"，并在 UI 上应把它当成"打开一个外部远程桌面窗口"。
+ * ## 为什么不再拉起 xfreerdp
+ * - 安卓端根本没有 `xfreerdp`，external-process 方案在那边是死路；
+ * - 外部进程的画面在**它自己的窗口**里，嵌不进标签页；
+ * - 自研之后桌面端与安卓端共用同一份实现（安卓只是把 IPC 换成 WS 桥）。
  *
- * ## 其它已知取舍
- * - 口令经命令行 `/p:` 传给子进程：同机其它用户能通过 `ps` 看到。
- *   xfreerdp3 支持 `/from-stdin` 可以规避，但那要区分二进制版本、并接管子进程 stdin；
- *   当前实现选择简单直接，风险在文档里写明（见汇报）。
- * - 外部窗口**无法在运行时原地改分辨率**：`sendResize` 会**重启查看器进程**并上新尺寸。
- *   这是刻意的行为（用户改分辨率 → 拿到一个新窗口），需要 UI 明确提示。
+ * ## 分层
+ * - `client.ts`：连接/协商/激活/更新分发（socket 壳 + 状态机）
+ * - `protocol/*`：字节级协议（MCS / GCC / 能力集 / 位图 / order / 输入 / NTLM / CredSSP）
+ * - **本文件**：会话管理 + 事件出口 + IPC 入参校验
+ *
+ * 事件出口是**可注入的 sink**：生产接到 `ctx.emit`，单测换成记录器，
+ * 所以这里不 import logger（那会把 Electron 拖进单测）。
  */
 
-import { spawn } from 'node:child_process'
-import { accessSync, constants } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { basename, join } from 'node:path'
 import { z } from 'zod'
 import { Events, type ConnectionState, type RdpConnection } from '@t1000/shared'
+import type { RdpFrameMessage, RdpPointerShape } from '@t1000/shared'
 import { AppError, parseInput } from '../../errors'
 import type { IpcContext, IpcHandler } from '../../ipc/router'
-
-/**
- * 候选可执行文件名（按优先级）。
- *
- * 命名在 FreeRDP 3 里**改了**：Debian/Ubuntu 24.04 起拆成三个包，分别提供
- * `xfreerdp3`（freerdp3-x11）、`wlfreerdp3`（freerdp3-wayland）、
- * `sdl-freerdp3`（freerdp3-sdl），而且**不一定有**不带版本号的名字。
- * 老列表只有 `xfreerdp`/`wlfreerdp`/`freerdp`，在 Ubuntu 24.04+ 上
- * 明明装了 FreeRDP 却报"未检测到"，RDP 直接不可用。
- */
-export const RDP_BINARY_CANDIDATES = [
-  'xfreerdp',
-  'xfreerdp3',
-  'wlfreerdp',
-  'wlfreerdp3',
-  'sdl-freerdp3',
-  'sdl-freerdp',
-  'freerdp',
-  'freerdp3',
-] as const
-
-/** 找不到二进制时的可操作提示（不是笼统失败） */
-export function rdpInstallHint(): string {
-  return [
-    '未检测到 FreeRDP，无法打开 RDP 会话。请先安装后再试：',
-    '  Debian/Ubuntu 24.04+ : sudo apt install freerdp3-x11（或 freerdp3-wayland）',
-    '  Debian/Ubuntu 22.04  : sudo apt install freerdp2-x11',
-    '  Fedora/RHEL:   sudo dnf install freerdp',
-    '  Arch:          sudo pacman -S freerdp',
-  ].join('\n')
-}
-
-/** RDP 默认端口 */
-/**
- * 把"进程秒退"翻译成人能看懂的原因。
- *
- * 为什么需要：外部客户端失败时只会给一个退出码（例如 wlfreerdp 在 X11 下返回 255），
- * 用户看到"异常退出 code=255"完全无从下手。而**秒退**（启动后极短时间内退出）
- * 几乎总是环境问题（显示后端不匹配、二进制不可执行），不是网络或凭据问题 ——
- * 把这条判据直接写出来，比让用户去猜有用得多。
- */
-export function explainRdpExit(executable: string, code: number | null, lifetimeMs: number): string {
-  const quickDeath = lifetimeMs < 3000
-  const name = basename(executable)
-
-  if (quickDeath && name.startsWith('wlfreerdp')) {
-    return (
-      '\n提示：wlfreerdp 是 **Wayland** 客户端，当前会话不是 Wayland（或显示未转发）时会立刻退出。' +
-      '在 X11 下请改用 xfreerdp（Debian/Ubuntu 装 freerdp-x11，Fedora 装 freerdp）'
-    )
-  }
-  if (quickDeath && (code === 126 || code === 127)) {
-    return '\n提示：退出码 126/127 表示二进制无法执行或找不到，通常是缺依赖或安装不完整'
-  }
-  if (quickDeath && code === 255) {
-    return '\n提示：客户端启动后立即退出，通常是**显示环境**问题（未找到可用的 DISPLAY/wayland），而不是网络或凭据问题'
-  }
-  return ''
-}
+import { withFreshSecrets } from '../store/fresh-secrets'
+import { RdpClient, type RdpClientState } from './client'
+import { needsUnicode, scanCodeFor, type KeyInput } from './scancode'
 
 export const RDP_DEFAULT_PORT = 3389
-/** follow-window 模式下的初始窗口尺寸（之后交给 /dynamic-resolution） */
 export const RDP_DEFAULT_WIDTH = 1280
 export const RDP_DEFAULT_HEIGHT = 800
 
-export interface RdpConnectOptions {
-  /** 全屏（/f）；契约里没有这个字段，由 UI 在 connect 时显式传 */
-  fullscreen?: boolean
-  /** 覆盖分辨率（优先级高于 connection 里的 width/height） */
-  width?: number
-  height?: number
-  /**
-   * 强制固定分辨率。
-   * 「跟随窗口」的连接在用户显式指定分辨率（改分辨率）时也要固定下来，
-   * 否则会被当作 follow-window 而忽略尺寸。
-   */
-  forceFixedSize?: boolean
-}
-
-/**
- * 把连接配置映射成 xfreerdp 命令行参数（**纯函数**，便于单测）。
- *
- * 映射规则：
- * - 主机：`/v:host:port`
- * - 认证：`/u:` `/d:` `/p:`，`/cert:ignore`（RDP 服务端多为自签证书，否则会卡在证书校验）
- * - 显示：固定分辨率 → `/size:WxH`；跟随窗口 → `/size:初始 + /dynamic-resolution`；全屏 → `/f`
- * - 画质：low → `/bpp:16 /network:modem`；balanced → `/bpp:24 /network:broadband`；high → `/bpp:32 /network:lan`
- * - 剪贴板：`/clipboard` 或 `-clipboard`
- */
-export function buildRdpArgs(connection: RdpConnection, options: RdpConnectOptions = {}): string[] {
-  const args: string[] = []
-
-  const port = connection.port > 0 ? connection.port : RDP_DEFAULT_PORT
-  args.push(`/v:${connection.host}:${port}`)
-  args.push(`/u:${connection.username}`)
-  if (connection.domain !== undefined && connection.domain !== '') {
-    args.push(`/d:${connection.domain}`)
-  }
-  // **必须显式给出 `/p:`，即使没有口令**。
-  //
-  // 否则 xfreerdp 会转去**命令行交互式索要凭据**；而我们是以管道启动的（stdin 不是 tty），
-  // 它会以 "ioctl 对设备不适当" 失败并立即退出 —— 表现为**没有窗口、只留一个退出码**
-  // （实测退出码 145），用户完全无从下手。
-  // 传空值则不同：它直接连上去，由**远端**弹出登录界面（这也是常见客户端的行为）。
-  //
-  // 注意：口令会出现在本机进程列表里（见文件头"已知取舍"）。
-  args.push(`/p:${connection.password ?? ''}`)
-  // 自签证书是 RDP 的常态；不忽略会让用户卡在证书对话框
-  args.push('/cert:ignore')
-
-  const explicitWidth = options.width ?? connection.width
-  const explicitHeight = options.height ?? connection.height
-  const hasSize = explicitWidth !== undefined && explicitHeight !== undefined
-  const fixed =
-    hasSize && (connection.displayMode === 'fixed-resolution' || options.forceFixedSize === true)
-
-  if (options.fullscreen === true) {
-    args.push('/f')
-  }
-  if (fixed) {
-    args.push(`/size:${Math.trunc(explicitWidth as number)}x${Math.trunc(explicitHeight as number)}`)
-  } else {
-    // 跟随窗口：给一个初始尺寸，再让 FreeRDP 跟随窗口大小变化
-    args.push(`/size:${RDP_DEFAULT_WIDTH}x${RDP_DEFAULT_HEIGHT}`)
-    args.push('/dynamic-resolution')
-  }
-
-  const quality = connection.quality ?? 'balanced'
-  if (quality === 'low') {
-    args.push('/bpp:16')
-    args.push('/network:modem')
-  } else if (quality === 'high') {
-    args.push('/bpp:32')
-    args.push('/network:lan')
-  } else {
-    args.push('/bpp:24')
-    args.push('/network:broadband')
-  }
-
-  args.push(connection.clipboardShare === true ? '/clipboard' : '-clipboard')
-  return args
-}
-
-/** 在 PATH 中找 FreeRDP 可执行文件；找不到返回 null */
-export function findRdpBinary(
-  env: NodeJS.ProcessEnv = process.env,
-  exists: (path: string) => boolean = defaultExecutableExists,
-): string | null {
-  const pathValue = env['PATH'] ?? ''
-  const dirs = pathValue.split(':').filter((dir) => dir.length > 0)
-  for (const candidate of RDP_BINARY_CANDIDATES) {
-    for (const dir of dirs) {
-      const full = join(dir, candidate)
-      if (exists(full)) return full
-    }
-  }
-  return null
-}
-
-function defaultExecutableExists(path: string): boolean {
-  try {
-    accessSync(path, constants.X_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
-// ---------------------------------------------------------------------------
-// 子进程抽象（注入以便单测；不真的拉起 GUI）
-// ---------------------------------------------------------------------------
-
-export interface RdpChildProcess {
-  readonly pid?: number | undefined
-  /** 子进程 stderr（用于把失败原因带给用户）；注入式实现可以不给 */
-  readonly stderr?:
-    | { on(event: 'data', listener: (chunk: Buffer | string) => void): unknown }
-    | null
-    | undefined
-  on(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown
-  on(event: 'error', listener: (err: Error) => void): unknown
-  kill(signal?: NodeJS.Signals): boolean
-}
-
-export type RdpSpawner = (file: string, args: readonly string[]) => RdpChildProcess
-
+/** 事件出口（生产 = ctx.emit；测试 = 记录器） */
 export interface RdpEventSink {
   state(sessionId: string, state: ConnectionState, message?: string): void
-  exit(sessionId: string, info: { code: number | null; signal: string | null; crashed: boolean }): void
+  ready(sessionId: string, info: { width: number; height: number; colorDepth: number }): void
+  frame(sessionId: string, frame: RdpFrameMessage): void
+  clipboard(sessionId: string, text: string): void
+  pointer(sessionId: string, shape: RdpPointerShape): void
+  stats(
+    sessionId: string,
+    stats: { frames: number; fps: number; bytesIn: number; bytesOut: number; kbps: number },
+  ): void
+  exit(sessionId: string, info: { crashed: boolean; message?: string }): void
 }
 
-export interface RdpManagerOptions {
-  sink: RdpEventSink
-  findBinary?: () => string | null
-  spawn?: RdpSpawner
+/** 客户端抽象（单测注入假实现，避免真的连网络） */
+export interface RdpClientLike {
+  readonly currentState: RdpClientState
+  readonly size: { width: number; height: number }
+  connect(): Promise<void>
+  close(): void
+  setEvents(events: Record<string, unknown>): void
+  mouseMove(x: number, y: number): void
+  mouseButton(button: 'left' | 'right' | 'middle', down: boolean, x: number, y: number): void
+  mouseWheel(delta: number, x: number, y: number): void
+  keyScancode(code: number, extended?: boolean, released?: boolean): void
+  keyUnicode(char: number, released?: boolean): void
+  refreshAll(): void
+  suppressOutput(suppress: boolean): void
+  readonly metrics: { frames: number; fps: number; bytesIn: number; bytesOut: number }
 }
+
+export type RdpClientFactory = (options: {
+  connection: RdpConnection
+  width: number
+  height: number
+}) => RdpClientLike
 
 interface RdpSession {
   sessionId: string
   connection: RdpConnection
-  options: RdpConnectOptions
-  child: RdpChildProcess
-  executable: string
-  /** 启动时刻，用于判断"秒退"（秒退几乎总是环境问题，不是网络问题） */
-  startedAt: number
-  /** stderr 最后几行（失败时附给用户；只保留尾部，避免无限增长） */
-  stderrTail: string[]
+  client: RdpClientLike
   state: ConnectionState
-  /** 我们主动结束（disconnect / resize 重启）→ 不算崩溃 */
-  stopping: boolean
-  /** 重启前先摘掉旧进程的 exit 监听影响 */
-  generation: number
+  width: number
+  height: number
+  colorDepth: number
+  closed: boolean
+  /** 上一次统计采样的入向字节数（算瞬时带宽） */
+  lastBytesIn: number
+  lastSampleAt: number
+}
+
+export interface RdpManagerOptions {
+  sink: RdpEventSink
+  createClient?: RdpClientFactory
+  /** 统计采样间隔（默认 1000ms） */
+  statsIntervalMs?: number
+  /** 定时能力（测试注入，避免真实 setInterval 泄漏） */
+  timer?: {
+    setInterval(fn: () => void, ms: number): unknown
+    clearInterval(handle: unknown): void
+  }
+}
+
+const systemTimer = {
+  setInterval: (fn: () => void, ms: number): unknown => setInterval(fn, ms),
+  clearInterval: (handle: unknown): void => {
+    clearInterval(handle as ReturnType<typeof setInterval>)
+  },
+}
+
+/** 把客户端状态机映射成界面用的 ConnectionState */
+function toUiState(state: RdpClientState): ConnectionState {
+  switch (state) {
+    case 'idle':
+    case 'tcp':
+    case 'negotiating':
+    case 'tls':
+    case 'auth':
+    case 'mcs':
+    case 'activation':
+      return 'connecting'
+    case 'active':
+      return 'ready'
+    case 'closed':
+      return 'disconnected'
+    case 'failed':
+      return 'failed'
+    default:
+      return 'connecting'
+  }
 }
 
 export class RdpManager {
   private readonly sessions = new Map<string, RdpSession>()
   private readonly sink: RdpEventSink
-  private readonly findBinary: () => string | null
-  private readonly spawnProcess: RdpSpawner
+  private readonly createClient: RdpClientFactory
+  private readonly statsIntervalMs: number
+  private readonly timer: NonNullable<RdpManagerOptions['timer']>
+  private statsHandle: unknown = null
 
   constructor(options: RdpManagerOptions) {
     this.sink = options.sink
-    this.findBinary = options.findBinary ?? ((): string | null => findRdpBinary())
-    this.spawnProcess =
-      options.spawn ??
-      ((file, args) =>
-        spawn(file, [...args], {
-          // 早先这里是 'ignore'：结果 xfreerdp 的报错全被丢掉，
-          // 用户只看到一个退出码（例如 145），无人能判断原因。
-          // 改成捕获 stderr —— 客户端几乎总是把失败原因写在 stderr 上。
-          stdio: ['ignore', 'ignore', 'pipe'],
-        }) as unknown as RdpChildProcess)
-  }
-
-  list(): Array<{ sessionId: string; state: ConnectionState; host: string; executable: string }> {
-    return [...this.sessions.values()].map((s) => ({
-      sessionId: s.sessionId,
-      state: s.state,
-      host: s.connection.host,
-      executable: basename(s.executable),
-    }))
-  }
-
-  /** 探测可执行文件；找不到抛**可操作**的错误 */
-  detectBinary(): string {
-    const file = this.findBinary()
-    if (file === null) {
-      throw AppError.unsupported(rdpInstallHint())
-    }
-    return file
-  }
-
-  connect(
-    connection: RdpConnection,
-    options: RdpConnectOptions = {},
-  ): { sessionId: string; executable: string; args: string[] } {
-    const executable = this.detectBinary()
-    const args = buildRdpArgs(connection, options)
-    const sessionId = randomUUID()
-
-    const child = this.spawnProcess(executable, args)
-    const session: RdpSession = {
-      sessionId,
-      connection,
-      options,
-      child,
-      executable,
-      startedAt: Date.now(),
-      stderrTail: [],
-      state: 'connecting',
-      stopping: false,
-      generation: 0,
-    }
-    this.sessions.set(sessionId, session)
-    this.sink.state(sessionId, 'connecting')
-    // 外部进程没有"就绪握手"可等：进程起来了就算 ready（窗口由它自己创建）
-    this.setState(session, 'ready')
-
-    this.watch(session, child)
-    return { sessionId, executable, args }
-  }
-
-  disconnect(sessionId: string): boolean {
-    const session = this.require(sessionId)
-    session.stopping = true
-    try {
-      session.child.kill('SIGTERM')
-    } catch {
-      /* 进程可能已退出 */
-    }
-    this.sessions.delete(sessionId)
-    this.setState(session, 'disconnected')
-    return true
+    this.createClient =
+      options.createClient ??
+      ((o) => {
+        const client = new RdpClient({
+          host: o.connection.host,
+          port: o.connection.port || RDP_DEFAULT_PORT,
+          username: o.connection.username,
+          password: o.connection.password ?? '',
+          domain: o.connection.domain,
+          width: o.width,
+          height: o.height,
+          colorDepth: 32,
+          quality: o.connection.quality ?? 'balanced',
+          clipboard: o.connection.clipboardShare !== false,
+        })
+        return client as unknown as RdpClientLike
+      })
+    this.statsIntervalMs = options.statsIntervalMs ?? 1000
+    this.timer = options.timer ?? systemTimer
   }
 
   /**
-   * 改分辨率：外部窗口无法原地改，**重启查看器进程**。
+   * 建立一个会话。
    *
-   * 行为要明确（汇报里也提了）：用户点"改分辨率"会拿到一个**新窗口**，
-   * 旧窗口关闭；RDP 会话本身会重连。返回 restarted=true 便于 UI 提示。
+   * **等激活完成才返回**：界面能拿到远端真实尺寸（可能与请求的不同，服务端
+   * 有自己的策略），画布一上来就是对的，不用先画一张错的再纠正。
    */
-  sendResize(sessionId: string, width: number, height: number): {
-    sessionId: string
-    width: number
-    height: number
-    restarted: boolean
-  } {
-    const session = this.require(sessionId)
-    const nextWidth = Math.max(320, Math.trunc(width))
-    const nextHeight = Math.max(240, Math.trunc(height))
+  async connect(
+    connection: RdpConnection,
+  ): Promise<{ sessionId: string; width: number; height: number; colorDepth: number }> {
+    const sessionId = randomUUID()
+    const width = connection.width ?? RDP_DEFAULT_WIDTH
+    const height = connection.height ?? RDP_DEFAULT_HEIGHT
+    const client = this.createClient({ connection, width, height })
 
-    // 旧进程标记为主动停止 → 不产生"崩溃"误报
-    session.stopping = true
-    session.generation += 1
+    const session: RdpSession = {
+      sessionId,
+      connection,
+      client,
+      state: 'connecting',
+      width,
+      height,
+      colorDepth: 32,
+      closed: false,
+      lastBytesIn: 0,
+      lastSampleAt: Date.now(),
+    }
+    this.sessions.set(sessionId, session)
+    this.sink.state(sessionId, 'connecting')
+    this.ensureStatsTimer()
+
+    let settled: (() => void) | null = null
+    let failed: ((e: Error) => void) | null = null
+
+    client.setEvents({
+      state: (state: RdpClientState, detail?: string) => {
+        if (session.closed) return
+        session.state = toUiState(state)
+        this.sink.state(sessionId, session.state, detail)
+      },
+      ready: (info: { width: number; height: number; colorDepth: number }) => {
+        session.width = info.width
+        session.height = info.height
+        session.colorDepth = info.colorDepth
+        this.sink.ready(sessionId, info)
+        settled?.()
+        settled = null
+        failed = null
+      },
+      frame: (commands: RdpFrameMessage['commands']) => {
+        if (session.closed || commands.length === 0) return
+        this.sink.frame(sessionId, {
+          sessionId,
+          desktopWidth: session.width,
+          desktopHeight: session.height,
+          commands,
+        })
+      },
+      pointer: (p: {
+        cacheIndex: number
+        data?: Buffer
+        width?: number
+        height?: number
+        hotX?: number
+        hotY?: number
+        bpp?: number
+        mask?: Buffer
+      }) => {
+        if (session.closed) return
+        // 客户端给的是 Buffer（零拷贝切片），跨进程要转 base64
+        this.sink.pointer(sessionId, {
+          cacheIndex: p.cacheIndex,
+          ...(p.data ? { data: p.data.toString('base64') } : {}),
+          ...(p.mask ? { mask: p.mask.toString('base64') } : {}),
+          ...(p.width === undefined ? {} : { width: p.width }),
+          ...(p.height === undefined ? {} : { height: p.height }),
+          ...(p.hotX === undefined ? {} : { hotX: p.hotX }),
+          ...(p.hotY === undefined ? {} : { hotY: p.hotY }),
+          ...(p.bpp === undefined ? {} : { bpp: p.bpp }),
+        })
+      },
+      clipboard: (text: string) => {
+        if (session.closed) return
+        this.sink.clipboard(sessionId, text)
+      },
+      error: (err: Error) => {
+        if (session.closed) return
+        session.state = 'failed'
+        this.sink.exit(sessionId, { crashed: true, message: err.message })
+        failed?.(err)
+        settled = null
+        failed = null
+      },
+      close: (reason: string) => {
+        if (session.closed) return
+        session.closed = true
+        session.state = 'disconnected'
+        this.sink.state(sessionId, 'disconnected', reason)
+        this.sink.exit(sessionId, { crashed: false, message: reason })
+        settled = null
+        failed = null
+      },
+    })
+
+    const activated = new Promise<void>((resolve, reject) => {
+      settled = resolve
+      failed = reject
+    })
+
     try {
-      session.child.kill('SIGTERM')
-    } catch {
-      /* ignore */
-    }
-
-    // 显式指定分辨率 → 强制固定尺寸（follow-window 的连接也照此处理）
-    const options: RdpConnectOptions = {
-      ...session.options,
-      width: nextWidth,
-      height: nextHeight,
-      forceFixedSize: true,
-    }
-    const args = buildRdpArgs(session.connection, options)
-    const child = this.spawnProcess(session.executable, args)
-
-    session.options = options
-    session.stopping = false
-    session.child = child
-    session.state = 'connecting'
-    this.sink.state(session.sessionId, 'connecting', '分辨率变更：正在重启远程桌面窗口')
-    this.setState(session, 'ready')
-    this.watch(session, child)
-
-    return { sessionId, width: nextWidth, height: nextHeight, restarted: true }
-  }
-
-  shutdown(): void {
-    for (const session of this.sessions.values()) {
-      session.stopping = true
+      await client.connect()
+      await activated
+    } catch (err) {
+      session.closed = true
+      this.sessions.delete(sessionId)
       try {
-        session.child.kill('SIGTERM')
+        client.close()
       } catch {
         /* ignore */
       }
+      throw err instanceof AppError ? err : AppError.badRequest(String((err as Error).message ?? err))
     }
-    this.sessions.clear()
+
+    return {
+      sessionId,
+      width: session.width,
+      height: session.height,
+      colorDepth: session.colorDepth,
+    }
   }
 
-  // -------------------------------------------------------------- 内部
+  disconnect(sessionId: string): boolean {
+    const session = this.sessions.get(sessionId)
+    if (!session) return false
+    session.closed = true
+    try {
+      session.client.close()
+    } catch {
+      /* ignore */
+    }
+    this.sessions.delete(sessionId)
+    this.sink.state(sessionId, 'disconnected')
+    if (this.sessions.size === 0) this.stopStatsTimer()
+    return true
+  }
 
   private require(sessionId: string): RdpSession {
     const session = this.sessions.get(sessionId)
-    if (!session) throw AppError.notFound(`RDP 会话不存在或已关闭: ${sessionId}`)
+    if (!session) throw AppError.badRequest('RDP 会话不存在或已结束')
+    if (session.closed) throw AppError.badRequest('RDP 会话已结束')
     return session
   }
 
-  private watch(session: RdpSession, child: RdpChildProcess): void {
-    const generation = session.generation
-    let exited = false
+  sendPointer(sessionId: string, x: number, y: number): { sent: boolean } {
+    const s = this.require(sessionId)
+    s.client.mouseMove(x, y)
+    return { sent: true }
+  }
 
-    child.on('error', (err) => {
-      if (exited || this.isStale(session, generation)) return
-      this.sink.state(session.sessionId, 'failed', err.message)
-      session.state = 'failed'
-    })
+  sendMouse(
+    sessionId: string,
+    button: 'left' | 'right' | 'middle',
+    down: boolean,
+    x: number,
+    y: number,
+  ): { sent: boolean } {
+    const s = this.require(sessionId)
+    s.client.mouseButton(button, down, x, y)
+    return { sent: true }
+  }
 
-    // 客户端几乎总把失败原因写在 stderr 上；只留尾部若干行避免无限增长
-    child.stderr?.on('data', (chunk) => {
-      const text = String(chunk)
-      for (const line of text.split('\n')) {
-        const trimmed = line.trim()
-        if (trimmed.length === 0) continue
-        session.stderrTail.push(trimmed)
-        if (session.stderrTail.length > 8) session.stderrTail.shift()
+  sendWheel(sessionId: string, delta: number, x: number, y: number): { sent: boolean } {
+    const s = this.require(sessionId)
+    s.client.mouseWheel(delta, x, y)
+    return { sent: true }
+  }
+
+  /**
+   * 键盘事件。
+   *
+   * 优先走扫描码（物理键位，修饰键/组合键才正确）；扫描码映射不到的可打印
+   * 字符走 Unicode 事件（否则中文、emoji、非美式布局的键都打不出来）。
+   */
+  sendKey(sessionId: string, input: KeyInput): { sent: boolean; mode: 'scancode' | 'unicode' | 'none' } {
+    const s = this.require(sessionId)
+    const sc = scanCodeFor(input.code)
+    if (sc) {
+      s.client.keyScancode(sc.code, sc.extended, !input.down)
+      return { sent: true, mode: 'scancode' }
+    }
+    const cp = needsUnicode(input)
+    if (cp !== null) {
+      s.client.keyUnicode(cp, false)
+      return { sent: true, mode: 'unicode' }
+    }
+    return { sent: false, mode: 'none' }
+  }
+
+  /**
+   * 请求远端改分辨率。
+   *
+   * 走 DisplayControl 动态通道（[MS-RDPEDISP]）：下发显示器布局，服务端据此
+   * 重排桌面并发起一次反应激活，新的 `desktopWidth/Height` 会在 RDP_READY 里回来。
+   * 通道没建立时**如实返回不支持** —— 假装成功会让用户盯着一个没变的桌面。
+   */
+  sendResize(sessionId: string, width: number, height: number): { supported: boolean; width: number; height: number } {
+    const s = this.require(sessionId)
+    if (width <= 0 || height <= 0) throw AppError.badRequest('分辨率必须是正数')
+    const client = s.client as unknown as { requestResize?: (w: number, h: number) => boolean }
+    if (typeof client.requestResize !== 'function' || !client.requestResize(width, height)) {
+      return { supported: false, width: s.width, height: s.height }
+    }
+    // 尺寸要等服务端的反应激活回来，这里先回报"请求已受理"用当前值
+    return { supported: true, width: s.width, height: s.height }
+  }
+
+  /**
+   * 本地剪贴板变化 → 声明给远端。
+   *
+   * 剪贴板通道是"拉"模型：我们只宣布"我能提供文本"，远端真要数据时会回来请求，
+   * 那时才把内容发过去。所以这里 `sent: true` 的含义是"已声明"，不是"已传输"。
+   */
+  sendClipboard(sessionId: string, text: string): { sent: boolean; length: number } {
+    const s = this.require(sessionId)
+    const client = s.client as unknown as { setClipboardText?: (t: string) => boolean }
+    const ok =
+      typeof client.setClipboardText === 'function' ? client.setClipboardText(text) : false
+    return { sent: ok, length: text.length }
+  }
+
+  refresh(sessionId: string): { sent: boolean } {
+    const s = this.require(sessionId)
+    s.client.refreshAll()
+    return { sent: true }
+  }
+
+  suppressOutput(sessionId: string, suppress: boolean): { sent: boolean } {
+    const s = this.require(sessionId)
+    s.client.suppressOutput(suppress)
+    return { sent: true }
+  }
+
+  stats(sessionId: string): { frames: number; fps: number; bytesIn: number; bytesOut: number } {
+    const s = this.require(sessionId)
+    const m = s.client.metrics
+    return { frames: m.frames, fps: m.fps, bytesIn: m.bytesIn, bytesOut: m.bytesOut }
+  }
+
+  get count(): number {
+    return this.sessions.size
+  }
+
+  private ensureStatsTimer(): void {
+    if (this.statsHandle !== null) return
+    this.statsHandle = this.timer.setInterval(() => {
+      const now = Date.now()
+      for (const session of this.sessions.values()) {
+        if (session.closed) continue
+        const m = session.client.metrics
+        const dt = Math.max(1, now - session.lastSampleAt)
+        const kbps = Math.round(((m.bytesIn - session.lastBytesIn) * 1000) / dt / 1024)
+        session.lastBytesIn = m.bytesIn
+        session.lastSampleAt = now
+        this.sink.stats(session.sessionId, {
+          frames: m.frames,
+          fps: Math.round(m.fps * 100) / 100,
+          bytesIn: m.bytesIn,
+          bytesOut: m.bytesOut,
+          kbps,
+        })
       }
-    })
-
-    child.on('exit', (code, signal) => {
-      if (exited) return
-      exited = true
-      if (this.isStale(session, generation)) return
-      // 主动结束（disconnect / shutdown / 重启）：状态已由调用方上报，这里不重复发事件
-      if (session.stopping) return
-
-      // 只有"非主动结束且非 0 退出"才算崩溃（用户关窗口通常是 code 0）
-      const crashed = code !== 0
-      session.stopping = true
-      session.state = 'disconnected'
-      this.sessions.delete(session.sessionId)
-
-      this.sink.state(
-        session.sessionId,
-        'disconnected',
-        crashed
-          ? `远程桌面进程异常退出（code=${String(code)}）` +
-            explainRdpExit(session.executable, code, Date.now() - session.startedAt) +
-            // 附上客户端自己的报错 —— 比任何我们自己猜的解释都准
-            (session.stderrTail.length > 0
-              ? `\n客户端输出：${session.stderrTail.slice(-3).join(' | ')}`
-              : '')
-          : undefined,
-      )
-      this.sink.exit(session.sessionId, {
-        code,
-        signal: signal === null ? null : String(signal),
-        crashed,
-      })
-    })
+    }, this.statsIntervalMs)
   }
 
-  /** 重启后旧进程的 exit 事件不应影响新进程的状态 */
-  private isStale(session: RdpSession, generation: number): boolean {
-    return session.generation !== generation
-  }
-
-  private setState(session: RdpSession, state: ConnectionState, message?: string): void {
-    session.state = state
-    if (message === undefined) this.sink.state(session.sessionId, state)
-    else this.sink.state(session.sessionId, state, message)
+  private stopStatsTimer(): void {
+    if (this.statsHandle === null) return
+    this.timer.clearInterval(this.statsHandle)
+    this.statsHandle = null
   }
 }
 
-// ---------------------------------------------------------------------------
-// IPC 接入
-// ---------------------------------------------------------------------------
-
-const rdpConnectionSchema = z
-  .object({
-    kind: z.literal('rdp'),
-    id: z.string().min(1),
-    name: z.string(),
-    host: z.string().min(1),
-    port: z.number().int().min(1).max(65535),
-    username: z.string().min(1),
-    password: z.string().optional(),
-    domain: z.string().optional(),
-    displayMode: z.enum(['follow-window', 'fixed-resolution']).optional(),
-    width: z.number().int().min(320).max(8192).optional(),
-    height: z.number().int().min(240).max(8192).optional(),
-    quality: z.enum(['low', 'balanced', 'high']).optional(),
-    clipboardShare: z.boolean().optional(),
-    createdAt: z.string(),
-    updatedAt: z.string(),
-  })
-  .passthrough()
-
-const connectSchema = z.object({
-  connection: rdpConnectionSchema,
-  fullscreen: z.boolean().optional(),
-  width: z.number().int().min(320).max(8192).optional(),
-  height: z.number().int().min(240).max(8192).optional(),
-})
-const sessionSchema = z.object({ sessionId: z.string().min(1) })
-const resizeSchema = z.object({
-  sessionId: z.string().min(1),
-  width: z.number().int().min(320).max(8192),
-  height: z.number().int().min(240).max(8192),
-})
-
-function sinkFromContext(getCtx: () => IpcContext | null): RdpEventSink {
-  return {
-    state: (sessionId, state, message) => {
-      const ctx = getCtx()
-      if (!ctx) return
-      ctx.emit(
-        Events.RDP_STATE,
-        message === undefined ? { sessionId, state } : { sessionId, state, message },
-      )
-    },
-    exit: (sessionId, info) => {
-      getCtx()?.emit(Events.RDP_EXIT, { sessionId, ...info })
-    },
-  }
-}
+/* ------------------------------------------------------------------ IPC 面 */
 
 let manager: RdpManager | null = null
-let activeCtx: IpcContext | null = null
+let managerCtx: IpcContext | null = null
 
-/** 应用退出时结束全部外部查看器进程 */
-export function shutdownRdp(): void {
-  manager?.shutdown()
-  manager = null
-}
-
-/** 供测试注入（替换单例） */
-export function setRdpManagerForTests(next: RdpManager | null): void {
-  manager = next
+function sinkFor(ctx: IpcContext): RdpEventSink {
+  return {
+    state: (sessionId, state, message) => {
+      ctx.emit(Events.RDP_STATE, { sessionId, state, ...(message === undefined ? {} : { message }) })
+    },
+    ready: (sessionId, info) => {
+      ctx.emit(Events.RDP_READY, { sessionId, ...info })
+    },
+    frame: (sessionId, frame) => {
+      ctx.emit(Events.RDP_FRAME, frame)
+    },
+    clipboard: (sessionId, text) => {
+      ctx.emit(Events.RDP_CLIPBOARD, { sessionId, text })
+    },
+    pointer: (sessionId, shape) => {
+      ctx.emit(Events.RDP_POINTER, { sessionId, shape })
+    },
+    stats: (sessionId, s) => {
+      ctx.emit(Events.RDP_STATS, { sessionId, ...s })
+    },
+    exit: (sessionId, info) => {
+      // 兼容旧字段（RdpView 曾经按 code/signal 区分"用户关窗口"与"崩了"）
+      ctx.emit(Events.RDP_EXIT, {
+        sessionId,
+        code: info.crashed ? 1 : 0,
+        signal: null,
+        crashed: info.crashed,
+      })
+    },
+  }
 }
 
 function getManager(ctx: IpcContext): RdpManager {
-  activeCtx = ctx
-  manager ??= new RdpManager({ sink: sinkFromContext(() => activeCtx) })
+  if (!manager || managerCtx !== ctx) {
+    manager = new RdpManager({ sink: sinkFor(ctx) })
+    managerCtx = ctx
+  }
   return manager
 }
 
+/** 仅供单测：替换/清理单例 */
+export function setRdpManagerForTests(next: RdpManager | null): void {
+  manager = next
+  if (next === null) managerCtx = null
+}
+
+export function shutdownRdp(): void {
+  if (!manager) return
+  for (const id of [...(manager as unknown as { sessions: Map<string, unknown> }).sessions?.keys?.() ?? []]) {
+    manager.disconnect(String(id))
+  }
+  manager = null
+  managerCtx = null
+}
+
+const sessionSchema = z.object({ sessionId: z.string().min(1) })
+const connectSchema = z.object({ connection: z.record(z.unknown()) })
+const pointerSchema = z.object({
+  sessionId: z.string().min(1),
+  x: z.number().int(),
+  y: z.number().int(),
+})
+const mouseSchema = z.object({
+  sessionId: z.string().min(1),
+  x: z.number().int(),
+  y: z.number().int(),
+  button: z.enum(['left', 'right', 'middle']),
+  down: z.boolean(),
+})
+const wheelSchema = z.object({
+  sessionId: z.string().min(1),
+  x: z.number().int(),
+  y: z.number().int(),
+  delta: z.number().int(),
+})
+const keySchema = z.object({
+  sessionId: z.string().min(1),
+  code: z.string(),
+  key: z.string(),
+  down: z.boolean(),
+  ctrl: z.boolean().optional(),
+  alt: z.boolean().optional(),
+  shift: z.boolean().optional(),
+})
+const resizeSchema = z.object({
+  sessionId: z.string().min(1),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
+})
+const suppressSchema = z.object({ sessionId: z.string().min(1), suppress: z.boolean() })
+
 export const rdpHandlers: Record<string, IpcHandler> = {
-  connect: (payload, ctx) => {
-    const { connection, fullscreen, width, height } = parseInput(connectSchema, payload)
-    const options: RdpConnectOptions = {
-      ...(fullscreen === undefined ? {} : { fullscreen }),
-      ...(width === undefined ? {} : { width }),
-      ...(height === undefined ? {} : { height }),
-    }
-    return getManager(ctx).connect(connection as unknown as RdpConnection, options)
+  connect: async (payload, ctx) => {
+    const { connection } = parseInput(connectSchema, payload)
+    // 渲染层缓存的可能是锁定态加载的 `__LOCKED__` 掩码，必须按 id 回库取真凭据
+    const fresh = withFreshSecrets(connection as unknown as RdpConnection)
+    return getManager(ctx).connect({
+      ...(fresh as unknown as RdpConnection),
+      port: Number((fresh as unknown as RdpConnection).port ?? RDP_DEFAULT_PORT) || RDP_DEFAULT_PORT,
+    })
   },
 
   disconnect: (payload, ctx) => {
@@ -544,9 +547,52 @@ export const rdpHandlers: Record<string, IpcHandler> = {
     return { sessionId, disconnected: getManager(ctx).disconnect(sessionId) }
   },
 
-  /** 改分辨率 = 重启外部查看器（外部窗口无法原地改，见文件头说明） */
+  sendPointer: (payload, ctx) => {
+    const { sessionId, x, y } = parseInput(pointerSchema, payload)
+    return getManager(ctx).sendPointer(sessionId, x, y)
+  },
+
+  sendMouse: (payload, ctx) => {
+    const { sessionId, x, y, button, down } = parseInput(mouseSchema, payload)
+    return getManager(ctx).sendMouse(sessionId, button, down, x, y)
+  },
+
+  sendWheel: (payload, ctx) => {
+    const { sessionId, x, y, delta } = parseInput(wheelSchema, payload)
+    return getManager(ctx).sendWheel(sessionId, delta, x, y)
+  },
+
+  sendKey: (payload, ctx) => {
+    const input = parseInput(keySchema, payload)
+    const { sessionId, ...rest } = input
+    return getManager(ctx).sendKey(sessionId, rest as KeyInput)
+  },
+
   sendResize: (payload, ctx) => {
     const { sessionId, width, height } = parseInput(resizeSchema, payload)
     return getManager(ctx).sendResize(sessionId, width, height)
+  },
+
+  sendClipboard: (payload, ctx) => {
+    const { sessionId, text } = parseInput(
+      z.object({ sessionId: z.string().min(1), text: z.string() }),
+      payload,
+    )
+    return getManager(ctx).sendClipboard(sessionId, text)
+  },
+
+  refresh: (payload, ctx) => {
+    const { sessionId } = parseInput(sessionSchema, payload)
+    return getManager(ctx).refresh(sessionId)
+  },
+
+  suppressOutput: (payload, ctx) => {
+    const { sessionId, suppress } = parseInput(suppressSchema, payload)
+    return getManager(ctx).suppressOutput(sessionId, suppress)
+  },
+
+  stats: (payload, ctx) => {
+    const { sessionId } = parseInput(sessionSchema, payload)
+    return getManager(ctx).stats(sessionId)
   },
 }

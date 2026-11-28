@@ -208,7 +208,23 @@ export const Actions = {
 
   vnc: ['connect', 'disconnect', 'sendPointer', 'sendKey'] as const,
 
-  rdp: ['connect', 'disconnect', 'sendResize'] as const,
+  rdp: [
+    'connect',
+    'disconnect',
+    /** 请求远端改分辨率（Display Control 虚拟通道；不支持时回退为重启会话） */
+    'sendResize',
+    'sendPointer',
+    'sendMouse',
+    'sendKey',
+    'sendWheel',
+    'sendClipboard',
+    /** 请服务端重画整屏（标签页切回来、窗口从最小化恢复） */
+    'refresh',
+    /** 隐藏时抑制服务端输出，省带宽 */
+    'suppressOutput',
+    /** 会话统计（帧数/带宽） */
+    'stats',
+  ] as const,
 
   monitor: [
     'start',

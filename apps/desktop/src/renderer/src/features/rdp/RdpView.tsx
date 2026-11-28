@@ -2,24 +2,43 @@
 // Copyright (C) 2026 terminal-1000 contributors
 
 /**
- * RDP 会话视图。
+ * RDP 会话视图（自研协议栈，画面内嵌在标签页里）。
  *
- * **它不是画面**：RDP 走外部 `xfreerdp` 进程，画面在**它自己的窗口**里，
- * 标签页里放不下（也和 SSH 内嵌终端不是一回事）。
+ * ## 帧路由（最重要的一条）
+ * `RDP_FRAME` 是**每帧一条**的高频事件，**绝不进全局 store** —— 否则每帧都会让
+ * 整棵树参与一次状态比对，画面必卡死。这里组件自己订阅，并且**用 rAF 合帧**：
+ * 事件到达只入队，下一帧一次性画完。
  *
- * 所以这个视图的职责只有一个：**把边界如实讲清楚**，并提供能操作的东西
- * （重启查看器尺寸、断开、复制安装命令），而不是留一块黑屏让用户以为崩了。
+ * ## 为什么传的是"压缩数据 + 指令"
+ * 主进程不做像素解码，只把协议结构翻译成命令。RDP 的 RLE 通常把一屏压到几十 KB，
+ * 解成 RGBA 再跨进程传会放大 30 倍。解码在 `render.ts` 里，与主进程共用
+ * `@t1000/shared` 的同一份实现（桌面/安卓都走这条）。
+ *
+ * ## 键盘
+ * - 物理键位走扫描码；映射不到的字符（中文、emoji、非美式布局）走 Unicode 事件。
+ * - `Ctrl+Alt+Del` 在远端是"安全注意序列"，浏览器里抢不到真组合键，所以工具栏
+ *   单独给一个按钮，按下时按顺序发 Ctrl↓ Alt↓ Del↓ Del↑ Alt↑ Ctrl↑。
  */
 
-import { useEffect, useState } from 'react'
-import { Events } from '@t1000/shared'
-import { Badge, Banner } from '../../components/Feedback'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Events, type ConnectionState, type RdpFrameMessage } from '@t1000/shared'
+import { Badge, Banner, EmptyState } from '../../components/Feedback'
 import { Button, IconButton } from '../../components/Button'
 import { Icon } from '../../components/Icon'
 import { toast } from '../../components/Toast'
 import { invoke, subscribe } from '../../lib/ipc'
 import { errorText } from '../../lib/format'
 import { copyText } from '../../lib/clipboard'
+import { pointerToCursor, RdpRenderer } from './render'
+import './rdp.css'
+
+const STATE_LABEL: Record<string, string> = {
+  idle: '空闲',
+  connecting: '连接中',
+  ready: '已连接',
+  disconnected: '已断开',
+  failed: '失败',
+}
 
 export interface RdpViewProps {
   sessionId: string | undefined
@@ -27,8 +46,15 @@ export interface RdpViewProps {
   host: string
   width: number
   height: number
-  /** 连接阶段的错误（UNSUPPORTED 时带安装命令），原样展示 */
+  /** 连接阶段的错误，原样展示 */
   errorMessage?: string
+}
+
+/** DOM 的 button → RDP 按钮名 */
+const BUTTONS: Record<number, 'left' | 'right' | 'middle'> = {
+  0: 'left',
+  2: 'right',
+  1: 'middle',
 }
 
 export function RdpView({
@@ -39,157 +65,356 @@ export function RdpView({
   height,
   errorMessage,
 }: RdpViewProps): React.JSX.Element {
-  const [exit, setExit] = useState<{
-    code: number | null
-    signal: string | null
-    crashed: boolean
-  } | null>(null)
-  const [restarting, setRestarting] = useState(false)
-  const [size, setSize] = useState({ w: width, h: height })
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const rendererRef = useRef<RdpRenderer | null>(null)
+  /** 待执行命令队列：事件只入队，rAF 里一次性执行 */
+  const queueRef = useRef<RdpFrameMessage['commands']>([])
+  const rafRef = useRef(0)
+
+  const [state, setState] = useState<ConnectionState>('connecting')
+  const [message, setMessage] = useState<string | null>(null)
+  const [size, setSize] = useState<{ w: number; h: number }>({ w: width, h: height })
+  const [stats, setStats] = useState({ frames: 0, fps: 0, kbps: 0 })
+  const [clipboard, setClipboard] = useState<string | null>(null)
+  const [cursor, setCursor] = useState('default')
+  const [captureKeys, setCaptureKeys] = useState(true)
+  const [scale, setScale] = useState<'fit' | 'actual'>('fit')
+  const [focused, setFocused] = useState(false)
+
+  const ready = state === 'ready'
+
+  /* ── 绘制 ─────────────────────────────────────── */
+
+  const flush = useCallback(() => {
+    rafRef.current = 0
+    const r = rendererRef.current
+    const cmds = queueRef.current
+    if (!r || cmds.length === 0) return
+    queueRef.current = []
+    for (const cmd of cmds) r.apply(cmd)
+    setStats((s) => ({ ...s, frames: r.frames }))
+  }, [])
+
+  /* ── 订阅帧（高频路径，不进 store） ───────────── */
 
   useEffect(() => {
     if (!sessionId) return
-    return subscribe(Events.RDP_EXIT, (p) => {
-      setExit({ code: p.code, signal: p.signal, crashed: p.crashed })
-    })
+    const r = new RdpRenderer()
+    rendererRef.current = r
+    const canvas = canvasRef.current
+    if (canvas) {
+      r.attach(canvas)
+      r.resize(width, height)
+    }
+    return () => {
+      r.detach()
+      rendererRef.current = null
+      if (rafRef.current) cancelAnimationFrame(rafRef.current)
+      rafRef.current = 0
+      queueRef.current = []
+    }
+  }, [sessionId, width, height])
+
+  useEffect(() => {
+    if (!sessionId) return
+    const offs = [
+      subscribe(Events.RDP_FRAME, (p) => {
+        if (p.sessionId !== sessionId) return
+        const r = rendererRef.current
+        if (!r) return
+        // 尺寸变化要在同一批里处理，否则 putImageData 会画到旧画布上
+        if (p.desktopWidth > 0 && p.desktopHeight > 0) {
+          const cur = r.size
+          if (cur.w !== p.desktopWidth || cur.h !== p.desktopHeight) {
+            r.resize(p.desktopWidth, p.desktopHeight)
+            setSize({ w: p.desktopWidth, h: p.desktopHeight })
+          }
+        }
+        queueRef.current.push(...p.commands)
+        if (rafRef.current === 0) rafRef.current = requestAnimationFrame(flush)
+      }),
+      subscribe(Events.RDP_READY, (p) => {
+        if (p.sessionId !== sessionId) return
+        setSize({ w: p.width, h: p.height })
+        rendererRef.current?.resize(p.width, p.height)
+      }),
+      subscribe(Events.RDP_STATE, (p) => {
+        if (p.sessionId !== sessionId) return
+        setState(p.state)
+        if (p.message !== undefined) setMessage(p.message)
+      }),
+      subscribe(Events.RDP_CLIPBOARD, (p) => {
+        if (p.sessionId !== sessionId) return
+        setClipboard(p.text)
+      }),
+      subscribe(Events.RDP_POINTER, (p) => {
+        if (p.sessionId !== sessionId) return
+        const c = pointerToCursor(p.shape)
+        setCursor(c.css)
+      }),
+      subscribe(Events.RDP_STATS, (p) => {
+        if (p.sessionId !== sessionId) return
+        setStats({ frames: p.frames, fps: p.fps, kbps: p.kbps })
+      }),
+      subscribe(Events.RDP_EXIT, (p) => {
+        if (p.sessionId !== sessionId) return
+        setState(p.crashed ? 'failed' : 'disconnected')
+        if (p.crashed) setMessage('远端会话异常中断')
+      }),
+    ]
+    return () => {
+      for (const off of offs) off()
+    }
+  }, [sessionId, flush])
+
+  /* ── 输入 ─────────────────────────────────────── */
+
+  /** 把 DOM 坐标换算回**远端桌面坐标**（画布可能被 CSS 缩放） */
+  const toRemote = useCallback((e: { clientX: number; clientY: number }): { x: number; y: number } | null => {
+    const canvas = canvasRef.current
+    if (!canvas) return null
+    const rect = canvas.getBoundingClientRect()
+    if (rect.width === 0 || rect.height === 0) return null
+    const x = Math.floor(((e.clientX - rect.left) / rect.width) * canvas.width)
+    const y = Math.floor(((e.clientY - rect.top) / rect.height) * canvas.height)
+    return {
+      x: Math.max(0, Math.min(canvas.width - 1, x)),
+      y: Math.max(0, Math.min(canvas.height - 1, y)),
+    }
+  }, [])
+
+  const call = useCallback(
+    (action: 'sendPointer' | 'sendMouse' | 'sendWheel' | 'sendKey', payload: Record<string, unknown>) => {
+      if (!sessionId) return
+      void invoke<'rdp', typeof action, Record<string, unknown>, unknown>('rdp', action, {
+        sessionId,
+        ...payload,
+      }).catch(() => undefined)
+    },
+    [sessionId],
+  )
+
+  const onMouse = useCallback(
+    (e: React.MouseEvent<HTMLCanvasElement>, kind: 'move' | 'down' | 'up') => {
+      if (!sessionId || !ready) return
+      const pos = toRemote(e)
+      if (!pos) return
+      if (kind === 'move') {
+        call('sendPointer', { x: pos.x, y: pos.y })
+        return
+      }
+      const button = BUTTONS[e.button]
+      if (!button) return
+      call('sendMouse', { x: pos.x, y: pos.y, button, down: kind === 'down' })
+    },
+    [call, ready, sessionId, toRemote],
+  )
+
+  const onWheel = useCallback(
+    (e: React.WheelEvent<HTMLCanvasElement>) => {
+      if (!sessionId || !ready) return
+      const pos = toRemote(e)
+      if (!pos) return
+      // 一格 = 120；向上为正
+      const delta = e.deltaY === 0 ? 0 : e.deltaY < 0 ? 1 : -1
+      if (delta === 0) return
+      call('sendWheel', { x: pos.x, y: pos.y, delta })
+    },
+    [call, ready, sessionId, toRemote],
+  )
+
+  const onKey = useCallback(
+    (e: React.KeyboardEvent<HTMLCanvasElement>, down: boolean) => {
+      if (!sessionId || !ready || !captureKeys) return
+      // 远端是"完整桌面"，几乎所有按键都该发过去；不 preventDefault 的话
+      // 空格会滚动页面、Tab 会跳焦点、Alt 会激活菜单
+      e.preventDefault()
+      call('sendKey', {
+        code: e.code,
+        key: e.key,
+        down,
+        ctrl: e.ctrlKey,
+        alt: e.altKey,
+        shift: e.shiftKey,
+      })
+    },
+    [call, captureKeys, ready, sessionId],
+  )
+
+  /** Ctrl+Alt+Del：浏览器抢不到这个组合，只能自己按顺序发 */
+  const sendCad = useCallback(async () => {
+    if (!sessionId) return
+    const send = (code: string, key: string, down: boolean): Promise<unknown> =>
+      invoke<'rdp', 'sendKey', Record<string, unknown>, unknown>('rdp', 'sendKey', {
+        sessionId,
+        code,
+        key,
+        down,
+      })
+    try {
+      await send('ControlLeft', 'Control', true)
+      await send('AltLeft', 'Alt', true)
+      await send('Delete', 'Delete', true)
+      await send('Delete', 'Delete', false)
+      await send('AltLeft', 'Alt', false)
+      await send('ControlLeft', 'Control', false)
+      toast.ok('已发送 Ctrl+Alt+Del')
+    } catch (err) {
+      toast.error(`发送失败：${errorText(err)}`)
+    }
   }, [sessionId])
 
-  const missingBinary = Boolean(errorMessage && /xfreerdp|freerdp/i.test(errorMessage))
+  /* ── 剪贴板 ───────────────────────────────────── */
 
-  const applyResize = async (): Promise<void> => {
-    if (!sessionId) return
-    setRestarting(true)
-    try {
-      const res = await invoke<'rdp', 'sendResize', Record<string, unknown>, { restarted?: boolean }>(
+  const onPaste = useCallback(
+    (e: React.ClipboardEvent<HTMLCanvasElement>) => {
+      if (!sessionId) return
+      const text = e.clipboardData.getData('text/plain')
+      if (!text) return
+      e.preventDefault()
+      void invoke<'rdp', 'sendClipboard', Record<string, unknown>, { sent: boolean }>(
         'rdp',
-        'sendResize',
-        { sessionId, width: size.w, height: size.h },
+        'sendClipboard',
+        { sessionId, text },
       )
-      // 外部窗口无法原地改分辨率，后端是**重启查看器进程**实现的，必须告诉用户
-      toast.info(res?.restarted ? '正在重启远程桌面窗口（外部窗口无法原地改分辨率）' : '已发送尺寸')
-    } catch (err) {
-      toast.error(`调整尺寸失败：${errorText(err)}`)
-    } finally {
-      setTimeout(() => setRestarting(false), 1500)
+        .then((res) => {
+          if (!res?.sent) toast.warn('远端剪贴板通道尚未就绪（剪贴板同步暂不可用）')
+        })
+        .catch(() => undefined)
+    },
+    [sessionId],
+  )
+
+  /* ── 可见性：隐藏时抑制服务端输出 ─────────────── */
+
+  useEffect(() => {
+    if (!sessionId) return
+    const onVisible = (): void => {
+      const hidden = document.visibilityState === 'hidden'
+      void invoke('rdp', 'suppressOutput', { sessionId, suppress: hidden }).catch(() => undefined)
+      if (!hidden) void invoke('rdp', 'refresh', { sessionId }).catch(() => undefined)
     }
-  }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [sessionId])
+
+  /* ── 样式 ─────────────────────────────────────── */
+
+  const canvasStyle = useMemo<React.CSSProperties>(() => {
+    if (scale === 'actual') return { width: size.w, height: size.h, maxWidth: 'none', maxHeight: 'none' }
+    return { maxWidth: '100%', maxHeight: '100%' }
+  }, [scale, size])
 
   return (
-    <div className="content" aria-label={`RDP ${title}`}>
+    <div className="rdp">
       <div className="t-toolbar">
         <Icon name="server" size={15} />
         <span className="panel-title">{title}</span>
-        <Badge tone={errorMessage ? 'danger' : exit?.crashed ? 'danger' : exit ? 'default' : 'ok'}>
-          {errorMessage ? '启动失败' : exit?.crashed ? '异常退出' : exit ? '已关闭' : '运行中'}
+        <Badge tone={ready ? 'ok' : state === 'failed' ? 'danger' : 'accent'}>
+          {STATE_LABEL[state] ?? state}
         </Badge>
+        <span className="term-toolbar__meta">
+          {size.w}×{size.h}
+          {ready ? ` · ${String(stats.frames)} 帧 · ${stats.fps.toFixed(1)} fps · ${String(stats.kbps)} KB/s` : ''}
+        </span>
         <div className="t-toolbar__spacer" />
+        <Button size="sm" variant="ghost" icon="refresh" onClick={() => void sendCad()}>
+          Ctrl+Alt+Del
+        </Button>
         <Button
           size="sm"
-          variant="ghost"
-          icon="refresh"
-          loading={restarting}
-          disabled={!sessionId}
-          onClick={() => void applyResize()}
+          variant={scale === 'fit' ? 'outline' : 'ghost'}
+          onClick={() => setScale((s) => (s === 'fit' ? 'actual' : 'fit'))}
+          title="在「适应窗口」和「原始尺寸」之间切换"
         >
-          应用新的窗口尺寸
+          {scale === 'fit' ? '适应窗口' : '原始尺寸'}
         </Button>
+        <Button
+          size="sm"
+          variant={captureKeys ? 'outline' : 'ghost'}
+          onClick={() => setCaptureKeys((v) => !v)}
+          title="关闭后按键不再发给远端，可以用本应用的快捷键"
+        >
+          键盘捕获
+        </Button>
+        {clipboard !== null ? (
+          <Button
+            size="sm"
+            variant="outline"
+            icon="copy"
+            title={clipboard.slice(0, 120)}
+            onClick={() => {
+              void copyText(clipboard).then(() => toast.ok('已复制远端剪贴板内容'))
+            }}
+          >
+            取回剪贴板
+          </Button>
+        ) : null}
+        <IconButton
+          icon="refresh"
+          label="请求远端重画整屏"
+          onClick={() =>
+            void (sessionId
+              ? invoke('rdp', 'refresh', { sessionId }).catch(() => undefined)
+              : Promise.resolve())
+          }
+        />
       </div>
 
-      <div className="content-scroll" style={{ padding: 18, maxWidth: 780 }}>
-        {errorMessage ? (
-          <div style={{ marginBottom: 16 }}>
-            <Banner
-              tone="error"
-              actions={
-                <Button
-                  size="sm"
-                  variant="outline"
-                  icon="copy"
-                  onClick={() => {
-                    void copyText(errorMessage)
-                    toast.ok('已复制错误信息（含安装命令）')
-                  }}
-                >
-                  复制
-                </Button>
-              }
-            >
-              {errorMessage}
-            </Banner>
+      {errorMessage ?? (state === 'failed' ? (message ?? '连接失败') : null) ? (
+        <div style={{ padding: '10px 12px 0' }}>
+          <Banner tone="error">{errorMessage ?? message}</Banner>
+        </div>
+      ) : null}
+
+      <div className="rdp-stage" onMouseDown={() => setFocused(true)}>
+        <canvas
+          ref={canvasRef}
+          className={`rdp-canvas${ready ? '' : ' rdp-canvas--hidden'}`}
+          style={{ ...canvasStyle, cursor }}
+          width={size.w}
+          height={size.h}
+          tabIndex={0}
+          onMouseDown={(e) => {
+            e.currentTarget.focus()
+            onMouse(e, 'down')
+          }}
+          onMouseUp={(e) => onMouse(e, 'up')}
+          onMouseMove={(e) => onMouse(e, 'move')}
+          onWheel={onWheel}
+          onContextMenu={(e) => e.preventDefault()}
+          onKeyDown={(e) => onKey(e, true)}
+          onKeyUp={(e) => onKey(e, false)}
+          onPaste={onPaste}
+          onBlur={() => setFocused(false)}
+          aria-label={`远程桌面 ${host}`}
+        />
+
+        {!ready ? (
+          <div className="rdp-overlay">
+            {state === 'failed' ? (
+              <EmptyState
+                icon="alert-triangle"
+                title="画面不可用"
+                text={message ?? errorMessage ?? '连接失败或已被远端断开。'}
+              />
+            ) : (
+              <div className="t-loading">
+                <span className="t-spinner" aria-hidden />
+                <span>{STATE_LABEL[state] ?? state}…</span>
+              </div>
+            )}
           </div>
         ) : null}
+      </div>
 
-        {/* 状态卡：明确告诉用户画面在哪，避免对着这块区域等黑屏 */}
-        <div className="settings-switch-row" style={{ gap: 10 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, fontWeight: 650 }}>
-            <Icon name="eye" size={16} />
-            {errorMessage ? '未启动' : exit ? '已结束' : '画面已在独立窗口打开'}
-          </div>
-          <div className="t-field__hint" style={{ lineHeight: 1.7 }}>
-            RDP 通过**外部 xfreerdp 进程**运行，
-            <b>画面在它自己的窗口里，不会嵌入本标签页</b>。
-            如果你没看到那个窗口，可能被最小化或被其它窗口挡住；
-            关闭那个窗口即视为结束会话。
-            {missingBinary ? ' 当前错误看起来是缺少 FreeRDP，请按上面的命令安装后重试。' : ''}
-          </div>
-        </div>
-
-        <div className="kv" style={{ gridTemplateColumns: '120px minmax(0, 1fr)', marginTop: 16 }}>
-          <div style={{ display: 'contents' }}>
-            <span className="kv__k">目标</span>
-            <span className="kv__v mono">{host}</span>
-          </div>
-          <div style={{ display: 'contents' }}>
-            <span className="kv__k">会话 ID</span>
-            <span className="kv__v mono">{sessionId ?? '（未建立）'}</span>
-          </div>
-          <div style={{ display: 'contents' }}>
-            <span className="kv__k">窗口尺寸</span>
-            <span className="kv__v">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                <input
-                  className="t-input"
-                  style={{ width: 90, height: 28 }}
-                  type="number"
-                  value={size.w}
-                  aria-label="宽度"
-                  onChange={(e) => setSize((s) => ({ ...s, w: Number(e.target.value) || 0 }))}
-                />
-                ×
-                <input
-                  className="t-input"
-                  style={{ width: 90, height: 28 }}
-                  type="number"
-                  value={size.h}
-                  aria-label="高度"
-                  onChange={(e) => setSize((s) => ({ ...s, h: Number(e.target.value) || 0 }))}
-                />
-                <IconButton
-                  icon="check"
-                  label="应用尺寸（会重启查看器进程）"
-                  loading={restarting}
-                  onClick={() => void applyResize()}
-                />
-              </span>
-            </span>
-          </div>
-        </div>
-
-        {exit ? (
-          <div style={{ marginTop: 16 }}>
-            {/* 「用户关窗口」和「崩了」是两种事，措辞必须不同 */}
-            <Banner tone={exit.crashed ? 'error' : 'info'}>
-              {exit.crashed
-                ? `远程桌面进程异常退出（code ${exit.code ?? '—'}${exit.signal === null ? '' : `, signal ${exit.signal}`}）。可能是参数不被 FreeRDP 接受或连接中断。`
-                : '远程桌面窗口已由用户关闭，会话结束。'}
-            </Banner>
-          </div>
-        ) : null}
-
-        <p className="t-field__hint" style={{ marginTop: 18 }}>
-          说明：本次不做内嵌画面。把外部窗口的画面搬进标签页需要 RDP 协议级实现或窗口嵌入
-          （X11 下还要处理无边框重定向），属于独立课题，不在本轮范围。
-        </p>
+      <div className="term-pane__status">
+        <span>
+          {focused ? '键盘已聚焦（按键直接发给远端）' : '点击画面后键盘生效'}
+          {captureKeys ? '' : ' · 键盘捕获已关闭'}
+        </span>
+        <div style={{ flex: 1 }} />
+        <span>自研 RDP 协议栈 · 鼠标/键盘/剪贴板已转发</span>
       </div>
     </div>
   )

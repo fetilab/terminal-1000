@@ -6,6 +6,7 @@
  */
 
 import type { ConnectionState, TerminalEncoding } from './connection'
+import type { RdpFrameMessage, RdpPointerShape } from './rdp'
 import type { MonitorSnapshot } from './monitor'
 import type { Settings } from './settings'
 
@@ -89,6 +90,12 @@ export const Events = {
 
   // RDP（外部 FreeRDP 进程方案）
   RDP_STATE: 'RDP_STATE',
+  RDP_READY: 'RDP_READY',
+  RDP_FRAME: 'RDP_FRAME',
+  RDP_CLIPBOARD: 'RDP_CLIPBOARD',
+  RDP_POINTER: 'RDP_POINTER',
+  RDP_STATS: 'RDP_STATS',
+  /** 会话结束（保留：连接被服务端断开/出错时告知界面） */
   RDP_EXIT: 'RDP_EXIT',
 
   // AI
@@ -292,11 +299,41 @@ export interface EventPayloads {
   [Events.VNC_ERROR]: { sessionId: string; message: string }
 
   [Events.RDP_STATE]: { sessionId: string; state: ConnectionState; message?: string }
+  /** 链路已激活：给出远端真实桌面尺寸与色深（可能与我们请求的不同） */
+  [Events.RDP_READY]: {
+    sessionId: string
+    width: number
+    height: number
+    colorDepth: number
+  }
+  /**
+   * 一帧画面。
+   *
+   * **只传压缩数据与指令，不传像素**：RDP 自己的 RLE 通常把一屏压到几十 KB，
+   * 解成 RGBA 再传会放大 30 倍（1080p 一帧 8MB）。详见 `shared/src/rdp.ts`。
+   *
+   * 这是每帧一条的高频事件，**绝不能进全局 store**（渲染层自己订阅 + rAF 合帧）。
+   */
+  [Events.RDP_FRAME]: RdpFrameMessage
+  /** 远端剪贴板（cliprdr 通道） */
+  [Events.RDP_CLIPBOARD]: { sessionId: string; text: string }
+  /** 远端指针形状变化（渲染层据此换 CSS 光标） */
+  [Events.RDP_POINTER]: { sessionId: string; shape: RdpPointerShape }
+  /** 会话统计（每秒一次，用于状态栏与带宽诊断） */
+  [Events.RDP_STATS]: {
+    sessionId: string
+    frames: number
+    fps: number
+    bytesIn: number
+    bytesOut: number
+    /** 最近一秒的入向字节数 */
+    kbps: number
+  }
   [Events.RDP_EXIT]: {
     sessionId: string
     code: number | null
     signal: string | null
-    /** 非正常退出（用于区分"用户关窗口"与"崩了"） */
+    /** 非正常退出（用于区分"用户断开"与"崩了/被踢"） */
     crashed: boolean
   }
 
