@@ -20,11 +20,16 @@
 | MCS + 激活 + 位图 | ✅ | 1280x800，shadow 侧 160fps 基准 |
 | 键盘 / 鼠标 | ✅ | 快速路径，含粘滞修饰键 |
 | DisplayControl 动态分辨率 | ✅ | 1280x800 → 1024x768 实测通过 |
-| CLIPRDR 剪贴板 | ❌ | 通道能就绪、服务端会 ACK，但双向都不出数据 |
+| CLIPRDR 剪贴板 远端→本地 | ✅ | FORMAT_LIST → LOCK → RESPONSE → DATA_REQUEST → DATA_RESPONSE 全链路实测通过 |
+| CLIPRDR 剪贴板 本地→远端 | ❌ | 已到"rdpclip 发 DATA_REQUEST、我方回包字节级正确"；Windows 延迟渲染仍不完成（见 §5.5） |
 | 安卓侧复用 | ⚠️ | 代码同源（`node-host` 直接打 `apps/desktop` 主进程），但没在真机复验 |
 
-测试现状：`src/main/services/rdp` 下 **106 passed / 9 skipped**（跳过的都是需要
+测试现状：`src/main/services/rdp` 下 **110 passed / 9 skipped**（跳过的都是需要
 真机环境变量的 e2e）。typecheck 双端 0 错误。
+
+> 2026-11-28 更新（提交 `90c64a2`）：两个根因已修 —— ① `drainStream` 的 fastpath
+> 解析异常会把读循环永久卡死（这才是"服务端不说话"的真相）；② CLIPRDR 长格式名
+> 编码错成 UTF-8 + 单字节 NUL（远端注册出名为 `Ā` 的垃圾格式）。见 §5.5。
 
 ---
 
@@ -215,12 +220,67 @@ recv CB_FORMAT_LIST_RESPONSE OK
 
 第三个候选：`CB_FORMAT_DATA_REQUEST` 发出前是否要先 LOCK 服务端数据。同理。
 
+### 5.5 本轮已解决 / 剩余问题（2026-11-28）
+
+**已解决的两个根因**
+
+1. **读循环被坏帧卡死**（`client.ts` `drainStream`）。真 Windows 的某个位图 PDU 让
+   `parseBitmapUpdate` 抛 `RDP 数据不足`，异常逃出 `drainStream` 后 `inbox` 不前进，
+   之后每个数据块都在同一段字节上重试再抛（日志里能看到 666 次 unhandled），
+   排在后面的**所有慢速路径消息**（CLIPRDR、DynamicVC）永远轮不到。
+   现在 catch 后丢弃该批字节 + `logUnknown('fastpath-parse-failed')` +
+   `lastParseError` 留痕，帧边界不破坏、下一帧重绘。
+   → 远端→本地剪贴板**立刻全链路打通**，这也是之前所有"服务端 ACK 后沉默"的真相。
+
+2. **CLIPRDR 长格式名编码**（`encodeFormatList` / `parseFormatList`）。
+   [MS-RDPECLIP] 2.2.2.1.1.1 规定名字是 **UTF-16LE + 0x0000**；我们写成 UTF-8 +
+   单字节 NUL，服务端按 UTF-16 读时把空名第二个 0x00 与下一条 formatId 首字节
+   拼成 U+0100 —— 实测远端剪贴板出现名为 `Ā` 的垃圾格式，整表错位。
+   修好后远端注册的格式恢复为 `[UnicodeText, Text, CanIncludeInClipboardHistory, CanUploadToCloudClipboard]`，
+   rdpclip 开始对我们发 `CB_FORMAT_DATA_REQUEST`。
+   验证手法：交互会话里 `[System.Windows.Forms.Clipboard]::GetDataObject().GetFormats($false)`。
+
+顺带把时序对齐了真客户端（FreeRDP 源码 + WITH_DEBUG_CLIPDRR 抓包）：
+- 本地无文本时 MONITOR_READY 后发**空表**（8 字节整包），不是非空表；
+- 收到服务端 FORMAT_LIST：`UNLOCK(旧) → LOCK(新) → RESPONSE → DATA_REQUEST(13)`；
+- 取到数据后 `UNLOCK`；
+- CLIENT_CAPS 只声明 `USE_LONG_FORMAT_NAMES(0x02)`，**不要回显**服务端的 0x3E
+  （回显会让 rdpclip 按"文件剪贴板客户端"对待、回 TEMP_DIRECTORY）。
+
+**剩余问题：本地→远端卡在 Windows 延迟渲染完成**
+
+现状证据（都在真机复现过）：
+- rdpclip 收到我们的非空 FORMAT_LIST 后回 `FORMAT_LIST_RESPONSE OK`；
+- 远端 `Get-Clipboard`/`GetData('UnicodeText')` 时 rdpclip 发来
+  `CB_FORMAT_DATA_REQUEST(formatId=0x0d)`；
+- 我们回的 `CB_FORMAT_DATA_RESPONSE` 字节级正确：`msgType=5, flags=0x0001,
+  dataLen=48`，载荷 UTF-16LE + 0x0000，CHANNEL_PDU_HEADER `len=56 | flags=0x13`；
+- 但远端读取线程**一直挂起**，直到客户端断开才返回空串（rdpclip 明显没把数据交出去）。
+
+已排除的变量：空表时机、caps flags（0x02/0x2E/0x3E）、SHOW_PROTOCOL 标志、
+只声明 CF_UNICODETEXT、回包不带结尾 NUL、200ms 后重发一次回包、
+修复 `logoffDesktopSession()` 的会话号（本机是 3 不是 1）、换新会话重建 rdpclip。
+
+**下一步建议**：拿一份"真客户端本地→远端成功"的 CLIPRDR 逐字节流水做对照。
+本机 `xfreerdp`（WITH_DEBUG_CLIPDRR）**在裸 Xvfb 下不会发非空 FORMAT_LIST**
+（XFIXES 有了、xsel 也成功设置选择，但它的 `clipboard->owner` 变化路径不触发，
+日志里只有握手那条空表），所以拿不到对照 —— 需要一个能真正公告剪贴板的 X/桌面环境
+（带窗口管理器的 X 会话、或 weston headless + wl-copy），或者一台跑 mstsc 的 Windows
+对着我们的 `freerdp-shadow-cli`（shadow 侧没有剪贴板，此路不通）。
+另一个可查方向：Windows 端 `rdpclip.exe` 是否要求客户端在每次 DATA_RESPONSE 前
+先收到并回 `CB_LOCK_CLIPDATA`（本机实测它并不发 LOCK）。
+
 ### 5.4 环境噪声（别被它误导）
 
 `rdpclip.exe` 只在**会话第一次被建立**时发 `CLIP_CAPS + MONITOR_READY`。
 反复重连到同一个已断开的会话时，它一个字节都不发 —— 看起来像"客户端坏了"，
 其实 xfreerdp 重连第二次也一样哑。所以：**跑剪贴板用例前先 logoff 掉旧会话**
 （测试里已经有 `logoffDesktopSession()`）。
+
+⚠️ **会话号未必是 1**：这台测试机 console=2、RDP 会话实测落在 3，
+`logoffDesktopSession()` 默认 `T1000_RDP_WIN_SESSION=1` 是个空操作。
+跑剪贴板用例时用 `query session` 看真实会话号并
+`export T1000_RDP_WIN_SESSION=<真实号>`，否则 rdpclip 不会重建。
 
 ---
 
