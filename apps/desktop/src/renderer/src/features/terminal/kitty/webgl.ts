@@ -859,7 +859,10 @@ export class WebGLTerminalRenderer {
       if (reverse) {
         const tmp = fg
         fg = { ...bg, a: 1 }
-        bg = { ...tmp, a: this.theme.bg.a }
+        // kitty background.slang: 反色格属于 special cell（is_special_cell += is_reversed），
+        // 背景 alpha 强制为 1。这里若沿用 theme.bg.a，透明背景（媒体背景时 alpha=0）下
+        // 反色底色整个消失，只剩浅色前景画在浅色页面上 —— 白字白底看不见。
+        bg = { ...tmp, a: 1 }
       }
       // kitty background.slang: displayed_foreground = lerp(cell_bg, fg, dim_opacity)。
       // 早先是「fg 乘 0.62」——黑字乘完还是黑，浅色主题上 DIM 完全看不出来。

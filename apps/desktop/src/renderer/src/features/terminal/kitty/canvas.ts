@@ -230,7 +230,10 @@ export class CanvasTerminalRenderer {
         if (reverse) {
           const tmp = fg
           fg = { ...bg, a: 1 }
-          bg = { ...tmp, a: this.theme.bg.a }
+          // kitty background.slang: 反色格属于 special cell（is_special_cell += is_reversed），
+          // 背景 alpha 强制为 1。这里若沿用 theme.bg.a，透明背景（媒体背景时 alpha=0）下
+          // 反色底色整个消失，只剩浅色前景画在浅色页面上 —— 白字白底看不见。
+          bg = { ...tmp, a: 1 }
         }
         // 与 WebGL 路径同源：kitty dim_opacity 是把前景往格子底色上兑（lerp(bg, fg, 0.4)）
         if ((flags & F_DIM) !== 0) fg = mixTo(fg, bg, DIM_OPACITY)

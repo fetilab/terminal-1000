@@ -179,6 +179,10 @@ function pasteFromClipboard(target: Terminal | null): void {
   void readClipboardText().then((text) => {
     if (text) target?.paste(text)
     else toast.info('剪贴板是空的，没有可粘贴的内容')
+    // 粘贴入口通常是右键菜单/工具条按钮：点击会把焦点从隐藏 textarea 抢走，
+    // 菜单关闭后焦点落到 body，用户不点一下终端就没法继续输入。粘贴完把焦点
+    // 还给终端（与 kitty 一致：粘贴不是焦点切换操作）。
+    target?.focus()
   })
 }
 
@@ -1270,6 +1274,8 @@ export function TerminalPane({ tab, visible }: TerminalPaneProps): React.JSX.Ele
           copySelection()
           // 同时写剪贴板 + 直接喂给会话：前者让用户还能粘到别处，后者是"把输出当输入"的本意
           if (selection) termRef.current?.paste(selection)
+          // 右键菜单同样会抢走焦点，操作完还给终端
+          termRef.current?.focus()
         },
       },
       {

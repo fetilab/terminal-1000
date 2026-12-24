@@ -34,8 +34,8 @@ android {
         applicationId = "dev.t1000.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 301
-        versionName = "0.3.1"
+        versionCode = 400
+        versionName = "0.4.0"
 
         // 只发 arm64：Node 运行时与原生模块都要针对 ABI 单独提供，
         // 每多一个 ABI 就多一份 40MB+ 的运行时与两套编译产物。

@@ -42,6 +42,7 @@ import {
 } from '@t1000/shared'
 import { useCallback, useRef, useSyncExternalStore } from 'react'
 import { invoke, subscribe } from './ipc'
+import { aggregateConnectionState } from './connectionState'
 import { ensureUnlocked } from './vault'
 import { toast } from '../components/Toast'
 import { applyAppearance } from '../theme/appearance'
@@ -741,9 +742,7 @@ export function selectProtocolCounts(s: AppState): Record<ConnectionKind, number
 
 /** 某个连接当前是否有活动会话（用于「已连接」指示） */
 export function tabStateForConnection(connectionId: string): ConnectionState | undefined {
-  const tab = state.tabs.find((t) => t.connectionId === connectionId)
-  if (!tab) return undefined
-  return tab.state === 'idle' ? undefined : tab.state
+  return aggregateConnectionState(state.tabs, connectionId)
 }
 
 /* ────────────────────────────────────────────── 基础动作 */
@@ -1668,9 +1667,7 @@ export async function connectManyAsGroup(connections: UiConnection[]): Promise<v
       toast.info(`${c.name}：${c.kind.toUpperCase()} 工作区尚未接入，已跳过`)
       continue
     }
-    await connectTo(c)
-    // connectTo 不返回 sessionId，从落库后的标签里取
-    const tab = [...state.tabs].reverse().find((t) => t.connectionId === c.id && t.sessionId)
+    const tab = await connectTo(c)
     if (tab?.sessionId) sessionIds.push(tab.sessionId)
   }
   if (sessionIds.length === 0) return
@@ -1815,19 +1812,11 @@ export function toggleTabFiles(tabId: string): void {
  * 注意：这里只负责「建标签 + 发起连接」，后续状态完全由 SSH_STATE 事件驱动，
  * 不在渲染层做乐观状态猜测——否则事件与本地状态会互相打架。
  */
-export async function connectTo(connection: UiConnection): Promise<void> {
-
-  // 幂等：同一连接已经在连接中/已连接时，只把焦点切过去，不再发起第二次握手。
-  // 重复点击、双击、批量操作叠加都不会产生多余会话——每个多余会话在远端都是一次真实登录。
-  const alive = state.tabs.find(
-    (t) =>
-      t.connectionId === connection.id &&
-      (t.state === 'connecting' || t.state === 'authenticating' || t.state === 'ready'),
-  )
-  if (alive) {
-    setState({ activeTabId: alive.tabId, view: 'console' })
-    return
-  }
+export async function connectTo(connection: UiConnection): Promise<TerminalTab | null> {
+  // 每次显式连接都开一个新会话标签：同一台目标主机允许多开（例如一个跑前台服务、
+  // 另一个看日志）。这里不再按 connectionId 做幂等合并 —— 否则「连接」按钮与
+  // 双击行永远只把焦点切回旧标签，用户无法对同一主机开第二个会话。
+  // 仍需防止同一手势重复触发：按钮点击与行双击已由 ConnectionList 的 target 判定隔离。
 
   // 带机密的连接必须先解锁：重启后库是锁定态，连接列表里机密字段是掩码缓存，
   // 直接发起连接会把 `__LOCKED__` 当凭据喂给 ssh2（报 Cannot parse privateKey 等）。
@@ -1836,7 +1825,7 @@ export async function connectTo(connection: UiConnection): Promise<void> {
     const unlocked = await ensureUnlocked('这条连接使用口令/私钥认证，需要先解锁本地库读取凭据。')
     if (!unlocked) {
       toast.warn('本地库未解锁，已取消连接')
-      return
+      return null
     }
   }
 
@@ -1875,10 +1864,7 @@ export async function connectTo(connection: UiConnection): Promise<void> {
         updateTab(tab.tabId, { sessionId: res.sessionId, state: 'ready' })
         touchConnection(connection.id)
       }
-      return
-    }
-
-    if (connection.kind === 'rdp') {
+    } else if (connection.kind === 'rdp') {
       // 失败时**必须保留原文**：缺 FreeRDP 的报错里带安装命令，要在界面上原样展示
       const res = await invoke<'rdp', 'connect', { connection: UiConnection }, { sessionId: string }>(
         'rdp',
@@ -1889,10 +1875,7 @@ export async function connectTo(connection: UiConnection): Promise<void> {
         updateTab(tab.tabId, { sessionId: res.sessionId, state: 'ready' })
         touchConnection(connection.id)
       }
-      return
-    }
-
-    if (connection.kind === 'tunnel') {
+    } else if (connection.kind === 'tunnel') {
       const res = await invoke<
         'forward',
         'open',
@@ -1904,28 +1887,30 @@ export async function connectTo(connection: UiConnection): Promise<void> {
         updateTab(tab.tabId, { sessionId: res.tunnelId, state: 'ready' })
         touchConnection(connection.id)
       }
-      return
-    }
-
-    // Telnet 没有 shell 通道，但对接网络设备的用法和终端一致，所以复用同一套标签/终端
-    const res = await invoke<
-      'ssh' | 'telnet',
-      'connect',
-      { connection: UiConnection },
-      { sessionId: string }
-    >(connection.kind === 'telnet' ? 'telnet' : 'ssh', 'connect', { connection })
-    if (res?.sessionId) {
-      // 连接即开监控：先探测远端代理（可装则弹窗询问），再按代理/脚本采集。
-      // 右栏只是展示面 —— 不因面板开着与否决定采不采集
-      updateTab(tab.tabId, { sessionId: res.sessionId, state: 'ready', monitorOpen: true })
-      void beginSessionMonitoring(res.sessionId)
-      touchConnection(connection.id)
+    } else {
+      // Telnet 没有 shell 通道，但对接网络设备的用法和终端一致，所以复用同一套标签/终端
+      const res = await invoke<
+        'ssh' | 'telnet',
+        'connect',
+        { connection: UiConnection },
+        { sessionId: string }
+      >(connection.kind === 'telnet' ? 'telnet' : 'ssh', 'connect', { connection })
+      if (res?.sessionId) {
+        // 连接即开监控：先探测远端代理（可装则弹窗询问），再按代理/脚本采集。
+        // 右栏只是展示面 —— 不因面板开着与否决定采不采集
+        updateTab(tab.tabId, { sessionId: res.sessionId, state: 'ready', monitorOpen: true })
+        void beginSessionMonitoring(res.sessionId)
+        touchConnection(connection.id)
+      }
     }
   } catch (err) {
     const message = errorText(err)
     updateTab(tab.tabId, { state: 'failed', message })
     toast.error(`连接 ${connection.name} 失败：${message}`)
   }
+  // 返回建立后的标签快照（带 sessionId），供并发分组/测试钩子精确拿到本次会话，
+  // 而不是从 tabs 末尾或按 connectionId 反查 —— 同一连接多开后旧会话会串。
+  return state.tabs.find((t) => t.tabId === tab.tabId) ?? tab
 }
 
 /** 打开本地终端（PTY）。pty 服务未就绪时给出明确提示而不是静默失败。 */

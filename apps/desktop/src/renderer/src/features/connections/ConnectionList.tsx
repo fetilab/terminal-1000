@@ -26,6 +26,7 @@ import {
   type UiConnection,
 } from '../../lib/store'
 import { CONNECTION_DND_TYPE } from './ConnectionsSidebar'
+import { aggregateConnectionState } from '../../lib/connectionState'
 
 const KIND_ICON: Record<UiConnection['kind'], IconName> = {
   ssh: 'terminal',
@@ -250,10 +251,9 @@ export function ConnectionList({ items, showInfo }: ConnectionListProps): React.
 
   const sort = useStoreShallow((s) => ({ sortKey: s.sortKey, sortDir: s.sortDir }))
 
-  const sessionStateOf = (connectionId: string): string | undefined => {
-    const tab = tabs.find((t) => t.connectionId === connectionId && t.state !== 'idle')
-    return tab?.state
-  }
+  // 同一连接可多开：状态按全部标签聚合（只要还有一个已连接就显示「已连接」）
+  const sessionStateOf = (connectionId: string): string | undefined =>
+    aggregateConnectionState(tabs, connectionId)
 
   return (
     <div className="connlist">

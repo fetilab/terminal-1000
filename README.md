@@ -5,8 +5,7 @@
 **terminal-1000** 把终端、文件传输、端口转发、图形远程桌面和服务器监控整合到一个桌面应用，
 面向需要管理多台服务器的开发者与运维人员。
 
-**许可证：[GPL-3.0](LICENSE)** · 当前版本：**v0.3.1**（Android 修复版；
-桌面端安装包仍是 0.3.0，代码无改动）
+**许可证：[GPL-3.0](LICENSE)** · 当前版本：**v0.4.0**
 
 ---
 
@@ -16,18 +15,18 @@
 
 | 格式 | 适用 | 说明 |
 |---|---|---|
-| `.deb` | Debian / Ubuntu 及衍生 | 约 100 MiB，`sudo apt install ./terminal-1000_0.3.0_amd64.deb` |
-| `.rpm` | Fedora / openSUSE / RHEL 系 | 约 101 MiB，`sudo dnf install ./terminal-1000-0.3.0.x86_64.rpm` |
-| `.pacman` | Arch / Manjaro | 约 100 MiB，`sudo pacman -U terminal-1000-0.3.0.pacman` |
+| `.deb` | Debian / Ubuntu 及衍生 | 约 100 MiB，`sudo apt install ./terminal-1000_0.4.0_amd64.deb` |
+| `.rpm` | Fedora / openSUSE / RHEL 系 | 约 101 MiB，`sudo dnf install ./terminal-1000-0.4.0.x86_64.rpm` |
+| `.pacman` | Arch / Manjaro | 约 100 MiB，`sudo pacman -U terminal-1000-0.4.0.pacman` |
 | `.AppImage` | 任意发行版 | 免安装，`chmod +x` 后直接运行 |
-| `.flatpak` | 支持 Flatpak 的环境 | `flatpak install ./terminal-1000-0.3.0-x86_64.flatpak` |
+| `.flatpak` | 支持 Flatpak 的环境 | `flatpak install ./terminal-1000-0.4.0-x86_64.flatpak` |
 | `.exe` | Windows 10+ | 原生 win32 构建（NSIS 安装器，约 128 MiB） |
-| `arm64-v8a.apk` | Android 平板（ARM，绝大多数设备） | 约 49 MiB，**请下 [v0.3.1](../../releases/tag/v0.3.1)**，见[安卓](#安卓平板)一节 |
+| `arm64-v8a.apk` | Android 平板（ARM，绝大多数设备） | 约 49 MiB，见[安卓](#安卓平板)一节 |
 | `x86_64.apk` | Android 平板（x86_64 模拟器 / Waydroid） | 约 48 MiB，同上 |
 
-> **Android 用户请用 v0.3.1**：0.3.0 的 arm64 包装上后点开就闪退（APK 里有 7 个
-> so 的页对齐被 AGP 的 strip 破坏，`linker64` 拒绝映射），根因与修法见
-> [CHANGELOG](CHANGELOG.md#031---2026-11-26)。桌面端在这个版本里没有改动。
+> v0.4.0 修复：同一目标主机可多开多个会话标签；Kitty 渲染器里粘贴后文字不再变白、
+> 粘贴后无需再点终端即可继续输入。并包含 Gitea 上已合入的自研 RDP 协议栈
+> 与文件栏/会话栏修复，详见 [CHANGELOG](CHANGELOG.md#040---2026-12-24)。
 
 每个版本都附 `SHA256SUMS.txt`，下载后可 `sha256sum -c` 自校验。
 
