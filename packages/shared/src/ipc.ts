@@ -328,9 +328,9 @@ export const Actions = {
     'push',
     'pull',
     'resolveConflict',
-    /** 设置传输方式（http 仅回环 / tsc1 加密通道）。显式选择，不做自动回退 */
+    /** 设置传输方式（http 仅回环 / tls 加密通道）。显式选择，不做自动回退 */
     'setTransport',
-    /** 探测 TSC/1 服务端身份（只握手、不发数据）→ 交用户核对指纹 */
+    /** 探测 TLS 服务端证书身份（只握手、不发数据）→ 交用户核对指纹 */
     'inspectServer',
     /** 用户确认指纹后写入钉扎 */
     'trustServer',

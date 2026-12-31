@@ -14,14 +14,16 @@
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Connection, SshConnection } from '@t1000/shared'
-import { StoreService, setStoreService } from '../store'
+import { StoreService, getStoreService, setStoreService } from '../store'
+import { storeKeyOf } from '../store/db'
 import { getSettings, resetSettingsCache, updateSettings } from '../settings'
 import { _resetSyncStateForTests, _setLastVersionForTests, syncHandlers } from './index'
-import { fingerprintOf } from './protocol'
+import { fingerprintOfCert } from './tls'
 
 // ── 启动真实后端 ──────────────────────────────────────
 
@@ -45,6 +47,8 @@ interface MiniServer {
 
 let server: MiniServer
 let endpointUrl: string
+let certDir: string
+let testCertPem: string
 
 const MASTER_PASSWORD = 'master-password-1'
 const USER_PASSWORD = 'passw0rd-strong'
@@ -87,7 +91,7 @@ function useClient(store: StoreService): void {
   // 设置也存放在 store 的 KV 里：换库必须一并清掉 settings 的内存缓存，
   // 否则会读到上一个库的设置（含被旧主密钥封装的令牌/口令，必然解不开）。
   resetSettingsCache()
-  // 换库后设置回到默认值，而默认传输是 tsc1；本文件的后端是明文 HTTP，故显式声明。
+  // 换库后设置回到默认值，而默认传输是 tls；本文件的后端是明文 HTTP，故显式声明。
   updateSettings({ sync: { transport: 'http' } })
 }
 
@@ -125,6 +129,20 @@ function uniqueUser(prefix: string): string {
 
 describe('sync 端到端（真实后端）', () => {
   beforeAll(async () => {
+    certDir = mkdtempSync(join(tmpdir(), 't1000-sync-cert-'))
+    execFileSync(
+      'openssl',
+      [
+        'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-days', '30',
+        '-subj', '/CN=terminal-1000-sync-test',
+        '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1',
+        '-keyout', join(certDir, 'key.pem'),
+        '-out', join(certDir, 'cert.pem'),
+      ],
+      { stdio: 'ignore' },
+    )
+    testCertPem = readFileSync(join(certDir, 'cert.pem'), 'utf8')
+
     server = createServer() as unknown as MiniServer
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     const addr = server.address()
@@ -135,11 +153,12 @@ describe('sync 端到端（真实后端）', () => {
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(resolve))
     rmSync(serverDataDir, { recursive: true, force: true })
+    rmSync(certDir, { recursive: true, force: true })
   })
 
   beforeEach(() => {
     useClient(makeUnlockedStore())
-    // ⚠️ 必须**显式**声明明文传输：默认已改为 tsc1（加密通道）。
+    // ⚠️ 必须**显式**声明明文传输：默认已改为 tls（加密通道）。
     // 本文件跑的是回环上的明文 HTTP 测试服务端，所以这里显式用 http ——
     // 这正是规范 §3.3.1 要的"不自动回退、由配置明确决定"。
     updateSettings({ sync: { endpoint: endpointUrl, enabled: true, token: '', transport: 'http' } })
@@ -290,12 +309,11 @@ describe('sync 端到端（真实后端）', () => {
     it('trustServer 后 status.pinned 为真；forgetServer 后为假', async () => {
       // 回归：清除钉扎曾写 undefined，而设置深合并会跳过 undefined，
       // 于是 forgetServer 报成功但旧钉扎继续生效。
-      // trustServer 会校验指纹与公钥同源，所以这里按公钥算出指纹
-      const publicKey = Buffer.alloc(32, 3).toString('base64')
-      const fingerprint = fingerprintOf(Buffer.from(publicKey, 'base64')).replace(/ /g, '')
+      // trustServer 会校验指纹与证书同源，所以这里按证书算出指纹
+      const fingerprint = fingerprintOfCert(testCertPem)
       const pinned = await call<{ pinned: boolean; fingerprint: string }>('trustServer', {
         fingerprint,
-        publicKey,
+        cert: testCertPem,
       })
       expect(pinned.pinned).toBe(true)
 
@@ -309,14 +327,63 @@ describe('sync 端到端（真实后端）', () => {
       expect(cleared.pinnedFingerprint).toBeNull()
     })
 
-    it('trustServer 拒绝指纹与公钥不匹配的输入', async () => {
+    it('trustServer 拒绝指纹与证书不匹配的输入', async () => {
       // trustServer 是同步 handler，call() 会同步抛出，因此用 toThrow 而非 rejects
       expect(() =>
         call('trustServer', {
           fingerprint: '00000000000000000000000000000000',
-          publicKey: Buffer.alloc(32, 9).toString('base64'),
+          cert: testCertPem,
         }),
       ).toThrow(/不匹配/)
+    })
+  })
+
+  describe('旧设置迁移（TSC/1 → TLS）', () => {
+    function writeRawSettingsDoc(data: unknown): void {
+      const db = getStoreService().db
+      db.put(storeKeyOf('Settings'), 'app', JSON.stringify({ version: 1, data }), Date.now())
+      resetSettingsCache()
+    }
+
+    it('transport:tsc1 迁移为 tls，旧 pin(publicKey) 清为 null 且不被视为已钉扎', async () => {
+      useClient(makeUnlockedStore())
+      writeRawSettingsDoc({
+        sync: {
+          transport: 'tsc1',
+          pin: { fingerprint: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', publicKey: 'AQID' },
+        },
+      })
+      const s = getSettings()
+      expect(s.sync.transport).toBe('tls')
+      expect(s.sync.pin).toBeNull()
+
+      // 迁移结果已落盘：重新读缓存仍是迁移后的值
+      resetSettingsCache()
+      const again = getSettings()
+      expect(again.sync.transport).toBe('tls')
+      expect(again.sync.pin).toBeNull()
+
+      // 即使运行时再塞入旧 pin，status 也必须视为未钉扎（不能触发身份变化误报）
+      updateSettings({
+        sync: { pin: { fingerprint: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', publicKey: 'x' } as never },
+      })
+      const status = await call<{ pinned: boolean; pinnedFingerprint: string | null; transport: string }>(
+        'status',
+        {},
+      )
+      expect(status.pinned).toBe(false)
+      expect(status.pinnedFingerprint).toBeNull()
+      expect(status.transport).toBe('tls')
+    })
+
+    it('未设置 transport 时默认 tls，旧 pin 同样清为 null', () => {
+      useClient(makeUnlockedStore())
+      writeRawSettingsDoc({
+        sync: { pin: { fingerprint: 'cccccccccccccccccccccccccccccccc', publicKey: 'x' } },
+      })
+      const s = getSettings()
+      expect(s.sync.transport).toBe('tls')
+      expect(s.sync.pin).toBeNull()
     })
   })
 

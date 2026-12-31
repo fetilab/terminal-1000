@@ -468,7 +468,7 @@ async function main() {
     // S21：同步服务端身份变化 → 渲染层**常驻告警**（端到端）
     //
     // 补的缺口：通道层早已验证"钉扎不符会被拒"，但**渲染层**那条告警从没有端到端证据。
-    // 这里真起两台不同身份的 TSC/1 服务端：先钉扎 A，再把地址指向 B —— 即"身份变了"。
+    // 这里真起两台不同证书的 TLS 服务端：先钉扎 A，再把地址指向 B —— 即"身份变了"。
     //
     // 顺带钉死一条纪律：分类必须来自结构化 `detail.code`。从错误文案里正则抠指纹
     // 在带空格指纹的格式下永不匹配，而"可能是中间人"退化成"请核对后信任"
@@ -480,12 +480,12 @@ async function main() {
       const formatFp = (raw) => (String(raw).replace(/\s+/g, '').match(/.{1,4}/g) ?? []).join(' ')
 
       try {
-        const { startTsc1Server } = await import(`${REPO_ROOT}server/src/tsc1/listener.js`)
+        const { startTlsServer } = await import(`${REPO_ROOT}server/src/tls/listener.js`)
 
-        /** 起一台真实 TSC/1 服务端；port=0 由内核分配，两台各自生成独立身份 */
+        /** 起一台真实 TLS 服务端；port=0 由内核分配，两台各自生成独立证书 */
         const startServer = async () => {
-          const dataDir = mkdtempSync(join(tmpdir(), 't1000-acc-tsc1-'))
-          const { server, identity } = await startTsc1Server({
+          const dataDir = mkdtempSync(join(tmpdir(), 't1000-acc-tls-'))
+          const { server, identity } = await startTlsServer({
             dataDir,
             host: '127.0.0.1',
             port: 0,
@@ -496,7 +496,7 @@ async function main() {
           const entry = {
             port: typeof addr === 'object' && addr ? addr.port : 0,
             fingerprint: identity.fingerprint,
-            publicKey: identity.publicKeyRaw.toString('base64'),
+            cert: identity.cert,
             close: () => {
               try { server.close() } catch { /* 已关 */ }
               rmSync(dataDir, { recursive: true, force: true })
@@ -561,30 +561,30 @@ async function main() {
         })()`)
 
         const serverA = await startServer()
-        await cdp.eval(INVOKE('settings', 'set', { path: 'sync.transport', value: 'tsc1' }))
-        await cdp.eval(INVOKE('settings', 'set', { path: 'sync.endpoint', value: `tsc1://127.0.0.1:${serverA.port}` }))
+        await cdp.eval(INVOKE('settings', 'set', { path: 'sync.transport', value: 'tls' }))
+        await cdp.eval(INVOKE('settings', 'set', { path: 'sync.endpoint', value: `tls://127.0.0.1:${serverA.port}` }))
         // 从"未钉扎"开始，保证下面这一枪打的是**首次连接**
         await cdp.eval(INVOKE('sync', 'forgetServer', {}))
 
         // ① 未钉扎登录失败：detail 必须结构化到达（不是 INTERNAL，也不是从文案里猜）
         const unpinned = await tryInvoke('sync', 'login', {
-          endpoint: `tsc1://127.0.0.1:${serverA.port}`, username: 'acc', password: 'acc-pass',
+          endpoint: `tls://127.0.0.1:${serverA.port}`, username: 'acc', password: 'acc-pass',
         })
         const unpinnedCode = unpinned?.error?.detail?.code
         const unpinnedFp = unpinned?.error?.detail?.fingerprint
 
         // ② 探测并钉扎 A（与界面"探测 → 核对 → 信任"是同一条主进程路径）
         const probed = await cdp.eval(INVOKE('sync', 'inspectServer', {}))
-        await cdp.eval(INVOKE('sync', 'trustServer', { fingerprint: probed.fingerprint, publicKey: probed.publicKey }))
+        await cdp.eval(INVOKE('sync', 'trustServer', { fingerprint: probed.fingerprint, cert: probed.cert }))
 
         // ③ 换另一台不同身份的服务端，并把地址指向它
         const serverB = await startServer()
         const different = serverB.fingerprint.replace(/\s/g, '') !== serverA.fingerprint.replace(/\s/g, '')
-        await cdp.eval(INVOKE('settings', 'set', { path: 'sync.endpoint', value: `tsc1://127.0.0.1:${serverB.port}` }))
+        await cdp.eval(INVOKE('settings', 'set', { path: 'sync.endpoint', value: `tls://127.0.0.1:${serverB.port}` }))
 
         // ④ 结构化读到"身份变化"的 code 与 expected/actual（契约面）
         const changed = await tryInvoke('sync', 'login', {
-          endpoint: `tsc1://127.0.0.1:${serverB.port}`, username: 'acc', password: 'acc-pass',
+          endpoint: `tls://127.0.0.1:${serverB.port}`, username: 'acc', password: 'acc-pass',
         })
         const changedCode = changed?.error?.detail?.code
         const expectedShown = formatFp(changed?.error?.detail?.expected ?? serverA.fingerprint)
@@ -608,7 +608,7 @@ async function main() {
           };
           const inputs = [...document.querySelectorAll('.svc-body input')];
           if (inputs.length < 3) return false;
-          setVal(inputs[0], 'tsc1://127.0.0.1:${serverB.port}');
+          setVal(inputs[0], 'tls://127.0.0.1:${serverB.port}');
           setVal(inputs[1], 'acc');
           setVal(inputs[2], 'acc-pass');
           return true;
@@ -640,7 +640,7 @@ async function main() {
           '"shellVis": (() => { const s = document.querySelector(".app-shell"); return s ? getComputedStyle(s).visibility : "no-shell" })(), ' +
           '"head": (document.body.innerText || "").slice(0, 120)})'
         const domDiag = ok ? '' : ' ‖DOM=' + JSON.stringify(await cdp.eval(diagExpr).catch((e) => String(e && e.message ? e.message : e)))
-        record('S21', '同步身份变化：渲染层常驻告警（真 TSC/1 服务端 + 真 UI 端到端）', ok ? 'PASS' : 'FAIL',
+        record('S21', '同步身份变化：渲染层常驻告警（真 TLS 服务端 + 真 UI 端到端）', ok ? 'PASS' : 'FAIL',
           `未钉扎code=${unpinnedCode ?? '—'} 身份变化code=${changedCode ?? '—'} 两身份不同=${different} ` +
           `锁屏=${lockSeen ? '见' : '无'} 解锁=${lockCleared} 外壳恢复=${shellBack} ` +
           `导航=${navRail}/${navSync} 面板=${panelUp} 填表=${filled} 点登录=${clicked} ` +

@@ -21,11 +21,13 @@ import { AppError, parseInput } from '../../errors'
 import {
   ServerIdentityChangedError,
   UntrustedServerError,
-  closeAllChannels,
-  getChannel,
-} from './channel-pool'
-import { SecureChannel } from './channel'
-import { fingerprintOf } from './protocol'
+  fingerprintOfCert,
+  isValidPin,
+  normalizeFingerprint,
+  probeServer,
+  tlsRequest,
+  type ServerPin,
+} from './tls'
 import type { IpcContext, IpcHandler } from '../../ipc/router'
 import { createLogger } from '../../logger'
 import { getStoreService, type StoreEntity } from '../store'
@@ -140,13 +142,13 @@ interface HttpResult {
 }
 
 /**
- * 解析 TSC/1 的 host/port。
+ * 解析 TLS 端点的 host/port。
  *
- * 允许两种写法：`tsc1://host:port` 或 `http://host:port`（用户指着 TSC/1 端口）。
- * **不接受不带端口的写法** —— TSC/1 端口与 HTTP 端口是分开的（理由见规范 §7：
- * 8787 仅回环正是 HTTP 侧采信 XFF 的前提，而加密通道必须能公网直连）。
+ * 允许三种写法：`tls://host:port`、`https://host:port` 与 `http://host:port`
+ * （用户指着 TLS 端口）。**不接受不带端口的写法** —— TLS 端口与 HTTP 端口是分开的
+ * （理由见规范：8787 仅回环正是 HTTP 侧采信 XFF 的前提，而加密通道必须能公网直连）。
  */
-function tsc1Target(): { host: string; port: number } {
+function tlsTarget(): { host: string; port: number } {
   const raw = getSyncSettings().endpoint
   if (!raw) throw AppError.badRequest('未配置同步服务地址')
   let url: URL
@@ -155,13 +157,17 @@ function tsc1Target(): { host: string; port: number } {
   } catch {
     throw AppError.badRequest(`同步服务地址不合法: ${raw}`)
   }
+  if (url.protocol !== 'tls:' && url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw AppError.badRequest(`同步服务地址不合法（必须是 tls://、https:// 或 http://）: ${raw}`)
+  }
   const port = url.port === '' ? 0 : Number(url.port)
   if (!Number.isInteger(port) || port <= 0) {
     throw AppError.badRequest(
-      'TSC/1 需要显式端口（例如 tsc1://host:8788）—— 加密通道与 HTTP 端口是分开的',
+      'TLS 需要显式端口（例如 tls://host:8788）—— TLS 端口与 HTTP 端口是分开的',
     )
   }
-  return { host: url.hostname, port }
+  // URL.hostname 对 IPv6 带方括号；tls.connect 需要裸地址
+  return { host: url.hostname.replace(/^\[|\]$/g, ''), port }
 }
 
 /** 是否回环地址（明文 HTTP 只允许回环） */
@@ -175,21 +181,24 @@ function isLoopbackHost(host: string): boolean {
   )
 }
 
+/** 取当前有效的 TLS 钉扎；旧的 TSC/1 `{ fingerprint, publicKey }` 视为未钉扎 */
+function currentPin(settings: SyncSettings): ServerPin | undefined {
+  return isValidPin(settings.pin) ? settings.pin : undefined
+}
+
 /**
- * 走 TSC/1 加密通道。
+ * 走 TLS 加密通道（证书钉扎）。
  *
- * 不退回 HTTP（规范 §3.3.1）。
- * 只要有 fallback，攻击者阻断握手即可降级成功，加密层就成了装饰。
+ * 不退回 HTTP。只要有 fallback，攻击者阻断握手即可降级成功，加密层就成了装饰。
  */
-async function callOverTsc1(
+async function callOverTls(
   path: string,
   options: { method?: string; body?: unknown; token?: string },
   settings: SyncSettings,
 ): Promise<HttpResult> {
-  const { host, port } = tsc1Target()
-  let channel
+  const { host, port } = tlsTarget()
   try {
-    channel = await getChannel(host, port, settings.pin ?? undefined)
+    return await tlsRequest(host, port, path, options, currentPin(settings))
   } catch (err) {
     if (err instanceof UntrustedServerError) {
       // 未钉扎：把指纹交给用户核对（**不自动信任**）。
@@ -208,17 +217,10 @@ async function callOverTsc1(
     }
     state.state = 'offline'
     throw AppError.internal(
-      `无法建立加密同步通道（${host}:${port}）：${err instanceof Error ? err.message : String(err)}
-` +
-        '（不会退回明文 HTTP —— 见规范 §3.3.1）',
+      `无法建立 TLS 同步通道（${host}:${port}）：${err instanceof Error ? err.message : String(err)}\n` +
+        '（不会退回明文 HTTP）',
     )
   }
-  const res = await channel.request(path, {
-    method: options.method ?? 'GET',
-    ...(options.body === undefined ? {} : { body: options.body }),
-    ...(options.token === undefined ? {} : { token: options.token }),
-  })
-  return { status: res.status, body: res.body }
 }
 
 async function call(
@@ -226,10 +228,12 @@ async function call(
   options: { method?: string; body?: unknown; token?: string } = {},
 ): Promise<HttpResult> {
   const settings = getSyncSettings()
-  const transport = settings.transport ?? 'tsc1'
+  // 兼容旧设置的 `tsc1`（settings 迁移也会改写，这里再做一层纵深防御）
+  const rawTransport = (settings.transport as string | undefined) ?? 'tls'
+  const transport = rawTransport === 'http' ? 'http' : 'tls'
 
-  if (transport === 'tsc1') {
-    return callOverTsc1(path, options, settings)
+  if (transport === 'tls') {
+    return callOverTls(path, options, settings)
   }
 
   // 明文 HTTP：**只允许回环**（规范 §3.3.1）。非回环直接拒绝并给迁移指引 ——
@@ -239,7 +243,7 @@ async function call(
     throw new AppError(
       'FORBIDDEN',
       `拒绝以明文 HTTP 连接非回环地址 ${url.hostname}：登录口令与会话令牌会在公网裸奔。\n` +
-        '请在「设置 → 同步」把传输方式改为 TSC/1（加密通道），并填好它的端口与服务端指纹。',
+        '请在「设置 → 同步」把传输方式改为 TLS（加密通道），并填好它的端口与服务端证书指纹。',
       { code: 'PLAINTEXT_NOT_ALLOWED' },
     )
   }
@@ -481,7 +485,7 @@ export const syncHandlers: Record<string, IpcHandler> = {
   /** 设置传输方式；显式指定，不按探测回退（规范 §3.3.1） */
   setTransport: (payload) => {
     const { transport } = parseInput(
-      z.object({ transport: z.enum(['http', 'tsc1']) }),
+      z.object({ transport: z.enum(['http', 'tls']) }),
       payload,
     )
     updateSyncSettings({ transport })
@@ -489,49 +493,55 @@ export const syncHandlers: Record<string, IpcHandler> = {
   },
 
   /**
-   * 探测 TSC/1 服务端身份。
+   * 探测 TLS 服务端证书身份。
    *
-   * 只做一次握手拿到指纹与公钥，**不发送任何应用数据**、也不写入钉扎 ——
+   * 只做一次握手拿到指纹与证书，**不发送任何应用数据**、也不写入钉扎 ——
    * 用户需要在另一条可信渠道（服务器本机日志）核对指纹后才调用 `trustServer`。
    */
   inspectServer: async () => {
-    const { host, port } = tsc1Target()
-    const probed = await SecureChannel.probe(host, port)
+    const { host, port } = tlsTarget()
+    const probed = await probeServer(host, port)
     return {
       fingerprint: probed.fingerprint,
-      // 公钥回传是为了让界面能把它交给 trustServer；它本身不是秘密，
+      // 证书回传是为了让界面能把它交给 trustServer；它本身可公开，
       // 但**指纹才是用户要核对的东西**
-      publicKey: probed.publicKey.toString('base64'),
+      cert: probed.cert,
     }
   },
 
   /** 用户确认指纹一致后写入钉扎 */
   trustServer: (payload) => {
-    const { fingerprint, publicKey } = parseInput(
-      z.object({ fingerprint: z.string().min(1), publicKey: z.string().min(1) }),
+    const { fingerprint, cert } = parseInput(
+      z.object({ fingerprint: z.string().min(1), cert: z.string().min(1) }),
       payload,
     )
-    // 指纹与公钥必须来自同一次探测，否则钉扎后无法建立连接
-    const expect = fingerprintOf(Buffer.from(publicKey, 'base64')).replace(/ /g, '')
-    if (expect !== fingerprint.replace(/ /g, '')) {
-      throw AppError.badRequest('指纹与公钥不匹配（两者必须来自同一次探测）')
+    // 指纹与证书必须来自同一次探测，否则钉扎后无法建立连接
+    let actual: string
+    try {
+      actual = fingerprintOfCert(cert)
+    } catch {
+      throw AppError.badRequest('证书格式不合法（必须为 PEM 证书）')
     }
-    updateSyncSettings({ pin: { fingerprint: expect, publicKey } })
+    const expect = normalizeFingerprint(fingerprint)
+    if (actual !== expect) {
+      throw AppError.badRequest('指纹与证书不匹配（两者必须来自同一次探测）')
+    }
+    updateSyncSettings({ pin: { fingerprint: actual, cert } })
     state.state = 'idle'
-    return { pinned: true, fingerprint: expect }
+    return { pinned: true, fingerprint: actual }
   },
 
-  /** 清除钉扎（服务端确实换了密钥时才用；之后会重新走首次连接流程） */
+  /** 清除钉扎（服务端确实换了证书时才用；之后会重新走首次连接流程） */
   forgetServer: () => {
     // 写 null 而非 undefined：设置深合并会跳过 undefined，旧钉扎会继续生效
     updateSyncSettings({ pin: null })
-    closeAllChannels()
     return { pinned: false }
   },
 
   status: (payload) => {
     parseInput(statusSchema, payload ?? {})
     const settings = getSyncSettings()
+    const pin = currentPin(settings)
     return {
       enabled: settings.enabled,
       endpoint: settings.endpoint ?? '',
@@ -546,10 +556,10 @@ export const syncHandlers: Record<string, IpcHandler> = {
       /**
        * 当前传输方式与钉扎状态；界面需展示，避免用户在未加密传输下同步。
        */
-      transport: settings.transport ?? 'tsc1',
-      pinned: settings.pin != null,
+      transport: settings.transport === 'http' ? 'http' : 'tls',
+      pinned: pin !== undefined,
       /** 已钉扎的指纹（可展示给用户核对；它本身不是秘密） */
-      pinnedFingerprint: settings.pin?.fingerprint ?? null,
+      pinnedFingerprint: pin?.fingerprint ?? null,
     }
   },
 

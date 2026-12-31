@@ -40,8 +40,8 @@ interface SyncStatus {
   lastVersion: number | null
   lastError: string | null
   conflictPolicy: string
-  /** 传输方式：http 仅回环，tsc1 为加密通道 */
-  transport: 'http' | 'tsc1'
+  /** 传输方式：http 仅回环，tls 为加密通道 */
+  transport: 'http' | 'tls'
   pinned: boolean
   pinnedFingerprint: string | null
 }
@@ -149,7 +149,7 @@ export default function SyncPanel(): React.JSX.Element {
       return
     }
     if (info.kind === 'plaintext-not-allowed') {
-      toast.error('明文传输被拒绝：请在设置里把传输方式改为 TSC/1')
+      toast.error('明文传输被拒绝：请在设置里把传输方式改为 TLS')
       return
     }
     toast.error(`${what}失败：${errorText(err)}`)
@@ -279,7 +279,7 @@ export default function SyncPanel(): React.JSX.Element {
             <TextInput
               value={endpoint}
               mono
-              placeholder="https://sync.example.com"
+              placeholder="tls://sync.example.com:8788"
               onChange={(e) => setEndpoint(e.target.value)}
             />
           </Field>

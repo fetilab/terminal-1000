@@ -164,6 +164,8 @@ export const DEFAULT_TRANSFER_SETTINGS: TransferSettings = {
 
 export const DEFAULT_SYNC_SETTINGS: SyncSettings = {
   enabled: false,
+  // 标准 TLS 为默认传输方式；明文 HTTP 仅允许回环且必须显式选择
+  transport: 'tls',
   autoSync: false,
   conflictPolicy: 'keep-newest',
   scopes: {
@@ -286,6 +288,34 @@ function migrateClipboardKeys(settings: Settings): boolean {
   // 没有 rev（0.2.7 及更早 / 全新安装）：值保持现状（出厂 false 或用户手动开的 true），只盖新戳
   term.clipboardKeysRev = CLIPBOARD_KEYS_REV
   return true
+}
+
+/**
+ * 同步传输方式与钉扎迁移（TSC/1 → TLS）。
+ *
+ * - 旧设置的 `transport: 'tsc1'` 视作 `'tls'`；
+ * - 旧钉扎 `{ fingerprint, publicKey }` 含 TSC/1 身份公钥、不含证书，与 TLS 不兼容：
+ *   必须清成 `null`（不能用 `undefined`，深合并会跳过），否则会触发"身份变化"误报。
+ */
+function migrateSync(settings: Settings): boolean {
+  const sync = settings.sync
+  if (!isPlainObject(sync)) return false
+  const s = sync as SyncSettings & { pin?: unknown }
+  let changed = false
+  if ((s.transport as unknown) === 'tsc1') {
+    s.transport = 'tls'
+    changed = true
+  }
+  const pin = s.pin
+  if (pin !== undefined && pin !== null) {
+    const p = pin as { fingerprint?: unknown; cert?: unknown }
+    if (typeof p.cert !== 'string' || p.cert.length === 0 || typeof p.fingerprint !== 'string') {
+      // 旧 TSC/1 pin（只有 publicKey）或损坏的 pin：视为未钉扎
+      s.pin = null
+      changed = true
+    }
+  }
+  return changed
 }
 
 /** 完整默认设置 */
@@ -469,12 +499,14 @@ function readDoc(): Settings {
     const merged = deepMerge(defaultSettings(), data)
     const hotkeysMigrated = migrateHotkeys(merged)
     const clipboardMigrated = migrateClipboardKeys(merged)
+    const syncMigrated = migrateSync(merged)
     // 迁移命中任意一项都立即落盘：避免每次启动都用内存里的迁移值、而设置面板显示旧值
-    if (appearanceMigrated || hotkeysMigrated || clipboardMigrated) {
+    if (appearanceMigrated || hotkeysMigrated || clipboardMigrated || syncMigrated) {
       writeDoc(merged)
       if (appearanceMigrated) log.info('外观设置已迁移到 v2（单滑杆 + 背景模糊）')
       if (hotkeysMigrated) log.info('快捷键配置已补齐新版本命令')
       if (clipboardMigrated) log.info('剪贴板键位已迁移：Ctrl+C 复制 / Ctrl+V 粘贴 默认开启')
+      if (syncMigrated) log.info('同步传输方式与钉扎已迁移到 TLS')
     }
     return merged
   } catch (err) {

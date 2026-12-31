@@ -545,10 +545,10 @@ export const SETTINGS_FIELDS: Record<
       label: '传输方式',
       kind: 'select',
       hint:
-        'TSC/1 为加密通道，公网直连必须用它；明文 HTTP 仅允许回环地址，' +
+        'TLS 为标准加密通道，公网直连必须用它；明文 HTTP 仅允许回环地址，' +
         '指向非回环地址会被拒绝（PLAINTEXT_NOT_ALLOWED）。不提供自动回退。',
       options: [
-        { value: 'tsc1', label: 'TSC/1 加密通道（推荐）' },
+        { value: 'tls', label: 'TLS 加密通道（推荐）' },
         { value: 'http', label: '明文 HTTP（仅回环）' },
       ],
     },

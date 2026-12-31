@@ -48,7 +48,7 @@ export function classifySyncError(err: unknown, pinnedFingerprint?: string | nul
      * 已钉扎却收到"未钉扎"时，**实际是身份变了**：两个结构化字段
      * （本地钉扎指纹 vs 对端本次出示的指纹）不一致即身份变化。
      *
-     * 主进程已能正确分类（`channel-pool` 抛 `ServerIdentityChangedError`），这里是纵深防御：
+     * 主进程已能正确分类（`tls.ts` 抛 `ServerIdentityChangedError`），这里是纵深防御：
      * 若上游漏带 `identityChanged` 标记而退回 `UntrustedServerError`，也不能把
      * "可能中间人"渲染成"首次连接，请核对后信任"。判据只用结构化字段。
      */

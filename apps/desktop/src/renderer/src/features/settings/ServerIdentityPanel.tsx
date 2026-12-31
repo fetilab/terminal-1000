@@ -7,14 +7,14 @@
  * 契约（主进程已实现，界面只消费）：
  * - `sync.setTransport({ transport })`；`http` 仅回环可用，非回环会被拒：
  *   `FORBIDDEN` + `detail.code === 'PLAINTEXT_NOT_ALLOWED'`。
- * - `sync.inspectServer()` 只握手不发送数据，返回 `{ fingerprint, publicKey }`；
+ * - `sync.inspectServer()` 只做 TLS 握手、不发送数据，返回 `{ fingerprint, cert }`；
  *   它**不校验钉扎**，所以未信任时也能拿到指纹用于核对。
- * - `sync.trustServer({ fingerprint, publicKey })`；两者必须来自同一次探测。
- * - `sync.forgetServer()` 清钉扎并关闭已建连接。
+ * - `sync.trustServer({ fingerprint, cert })`；两者必须来自同一次探测。
+ * - `sync.forgetServer()` 清钉扎。
  * - 登录被拒时：`UNAUTHORIZED` + `detail.code === 'UNTRUSTED_SERVER'`（带 `detail.fingerprint`）；
  *   `FORBIDDEN` + `detail.code === 'SERVER_IDENTITY_CHANGED'`（带 `expected` / `actual`）。
  *
- * 指纹格式由 `fingerprintOf` 决定：sha256 前 32 个 hex 字符，按 4 字符分组 —— 共 8 组，
+ * 指纹格式由 `fingerprintOfCert` 决定：证书 SHA-256 前 16 字节（32 个 hex 字符），按 4 字符分组 —— 共 8 组，
  * 便于电话/聊天里口述核对。这里再分组一次是为了容忍上游去掉空格的写法。
  */
 
@@ -34,7 +34,7 @@ export { classifySyncError, formatFingerprint }
 export type { SyncErrorInfo }
 
 export interface SyncStatusView {
-  transport: 'http' | 'tsc1'
+  transport: 'http' | 'tls'
   pinned: boolean
   pinnedFingerprint: string | null
   endpoint: string
@@ -71,7 +71,7 @@ export function ServerIdentityPanel({
   onChanged,
 }: ServerIdentityPanelProps): React.JSX.Element {
   const [status, setStatus] = useState<SyncStatusView | null>(null)
-  const [probed, setProbed] = useState<{ fingerprint: string; publicKey: string } | null>(null)
+  const [probed, setProbed] = useState<{ fingerprint: string; cert: string } | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [warning, setWarning] = useState<SyncErrorInfo | null>(null)
 
@@ -95,7 +95,7 @@ export function ServerIdentityPanel({
   // 登录被判定为"未钉扎"时，主进程会把指纹放在 detail 里 —— 直接带进确认流程
   useEffect(() => {
     if (initialFingerprint) {
-      setProbed({ fingerprint: initialFingerprint, publicKey: '' })
+      setProbed({ fingerprint: initialFingerprint, cert: '' })
     }
   }, [initialFingerprint])
 
@@ -104,7 +104,7 @@ export function ServerIdentityPanel({
     if (initialError && initialError.kind !== 'other') setWarning(initialError)
   }, [initialError])
 
-  const setTransport = async (transport: 'http' | 'tsc1'): Promise<void> => {
+  const setTransport = async (transport: 'http' | 'tls'): Promise<void> => {
     setBusy('transport')
     try {
       await invoke<'sync', 'setTransport', { transport: string }, unknown>('sync', 'setTransport', {
@@ -127,7 +127,7 @@ export function ServerIdentityPanel({
         'sync',
         'inspectServer',
         Record<string, never>,
-        { fingerprint: string; publicKey: string }
+        { fingerprint: string; cert: string }
       >('sync', 'inspectServer', {})
       setProbed(res)
     } catch (err) {
@@ -138,8 +138,8 @@ export function ServerIdentityPanel({
   }
 
   const trust = async (): Promise<void> => {
-    if (!probed?.publicKey) {
-      // 只从错误里拿到指纹时没有公钥，必须重新探测一次（两者必须同源）
+    if (!probed?.cert) {
+      // 只从错误里拿到指纹时没有证书，必须重新探测一次（两者必须同源）
       await probe()
       return
     }
@@ -147,7 +147,7 @@ export function ServerIdentityPanel({
     try {
       await invoke<'sync', 'trustServer', Record<string, unknown>, unknown>('sync', 'trustServer', {
         fingerprint: probed.fingerprint,
-        publicKey: probed.publicKey,
+        cert: probed.cert,
       })
       toast.ok('已信任该服务端身份')
       setProbed(null)
@@ -186,8 +186,8 @@ export function ServerIdentityPanel({
           面板只负责把后果讲清楚，并在明文+非回环时给一键修正。 */}
       <div className="synctransport-summary">
         <span className="synctransport-summary__label">当前传输方式</span>
-        {transport === 'tsc1' ? (
-          <Badge tone="ok">TSC/1 加密通道</Badge>
+        {transport === 'tls' ? (
+          <Badge tone="ok">TLS 加密通道</Badge>
         ) : (
           <Badge tone="warn">明文 HTTP（仅回环）</Badge>
         )}
@@ -201,9 +201,9 @@ export function ServerIdentityPanel({
               size="sm"
               variant="primary"
               loading={busy === 'transport'}
-              onClick={() => void setTransport('tsc1')}
+              onClick={() => void setTransport('tls')}
             >
-              改为 TSC/1
+              改为 TLS
             </Button>
           }
         >
@@ -306,12 +306,12 @@ export function ServerIdentityPanel({
               variant="primary"
               icon="check"
               loading={busy === 'trust'}
-              disabled={!probed.publicKey}
+              disabled={!probed.cert}
               onClick={() => void trust()}
             >
-              {probed.publicKey ? '信任此服务器' : '重新探测后信任'}
+              {probed.cert ? '信任此服务器' : '重新探测后信任'}
             </Button>
-            {probed.publicKey ? (
+            {probed.cert ? (
               <Button
                 variant="ghost"
                 icon="copy"
