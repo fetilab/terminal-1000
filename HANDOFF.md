@@ -96,6 +96,11 @@ docs/                    架构、性能目标、部署、协议规范
 - 证书与证书指纹：首次启用 TLS 在 `<dataDir>/tls/` 生成 `cert.pem` / `key.pem`（0600）；
   `node server/src/tls/identity.js --fingerprint` 只读打印当前证书 SHA-256 指纹
 - 部署、端口隔离、反代与回滚方式：`docs/SELF-HOSTING.md`
+- 当前部署（2026-12-31）：同步服务在 192.168.1.187 的 `/mnt/hdd-btrfs/terminal-1000/app`，
+  TLS 证书指纹 `c58d 4e14 3a00 3710 b57d 0438 b95a 779a`（公网 `mc.mosfetech.de5.net:8788` / LAN `192.168.1.187:8788`）；
+  systemd drop-in `/etc/systemd/system/terminal-1000-sync.service.d/tls.conf`（`T1000_TLS_ENABLE=1`、`T1000_TLS_PORT=8788`、`T1000_TLS_HOST=::`）；
+  公网真机验收 `T1000_TLS_E2E=mc.mosfetech.de5.net:8788 pnpm vitest run src/main/services/sync/tls.remote.test.ts` 3/3 通过。
+  回滚备份：`/mnt/hdd-btrfs/terminal-1000/app-src-before-tls-*.tgz`（旧 TSC/1 版 8788 不再兼容新客户端，如需回滚须同时回滚客户端）
 
 ### 远程执行（dsh-remote）—— 有陷阱
 绑定机器后**所有 bash 命令都在远端执行**，而远端那份目录是**旧的同步镜像**。
