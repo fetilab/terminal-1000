@@ -57,7 +57,7 @@ export interface CollectorTransport {
   /**
    * 代理通道（可选）。
    *
-   * 返回 null 表示这台服务器没有可用代理（没装 / 没 python3 / 用户拒绝），
+   * 返回 null 表示这台服务器没有可用代理（没装 / 架构不支持 / 用户拒绝），
    * 采集器会**自动回退**到 exec 脚本模式 —— 代理是加速手段，不是前提条件。
    */
   agentSample?(
@@ -474,7 +474,7 @@ export class MonitorCollector {
   /**
    * 取一次原始输出：**优先代理，拿不到就回退脚本**。
    *
-   * 代理失败不能变成"监控坏了"——服务器没 python3、用户拒绝安装、
+   * 代理失败不能变成"监控坏了"——服务器架构不支持、用户拒绝安装、
    * 代理被系统清理掉，都是正常情况，脚本模式一直可用。
    */
   private async collectPayload(

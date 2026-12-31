@@ -202,6 +202,9 @@ async function main() {
       // 允许的协议约束仍由主进程的 isAllowedUpdateUrl 把关
       env: {
         ...process.env,
+        // 验收必须走一次性数据目录：prepareDataDir() 只在 T1000_TEST_HOOK=1 时隔离，
+        // 否则会读写真实的 ~/.config/terminal-1000（库里的主密码/设置不属于测试）。
+        T1000_TEST_HOOK: '1',
         ...(process.env.T1000_UPDATE_URL ? {} : { T1000_UPDATE_URL: '' }),
         // AI key 只经环境变量传入，**不写进仓库**；没有就跳过真实 AI 验证
         ...(process.env.T1000_AI_KEY ? { T1000_AI_KEY: process.env.T1000_AI_KEY } : {}),
@@ -236,8 +239,9 @@ async function main() {
 
     // ── 先解锁/设主密码：多数数据类条目依赖它 ──
     const unlocked = await cdp.eval(INVOKE('store', 'isUnlocked', {}))
-    if (!unlocked) {
-      await cdp.eval(INVOKE('store', 'setMasterPassword', { password: 'Acceptance#2026' }))
+    if (!unlocked?.unlocked) {
+      // store.isUnlocked 返回 { unlocked, initialized }；首次设置主密码的参数名是 newPassword
+      await cdp.eval(INVOKE('store', 'setMasterPassword', { newPassword: 'Acceptance#2026' }))
     }
 
     // ════════ 第 6 条：笔记创建/编辑/搜索，废纸篓可恢复 ════════

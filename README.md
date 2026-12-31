@@ -184,7 +184,7 @@ T1000_TLS_ENABLE=1 T1000_TLS_HOST=:: node src/index.js    # 再加 TLS 8788（�
 ### 外观与美化
 - 背景可播放：**纯色 / 图片 / 视频 / TS 脚本**
 - 三个内置脚本开箱即用：`matrix` 代码雨、`donut` 旋转甜甜圈、`snow` 下雪
-- 自带帧率上限与错误围栏；脚本怎么写见 [docs/background-scripts.md](docs/background-scripts.md)
+- 自带帧率上限与错误围栏；脚本在独立沙箱 Worker（OffscreenCanvas）中运行，无 DOM / IPC / 网络访问；脚本怎么写见 [docs/background-scripts.md](docs/background-scripts.md)
 - 毛玻璃与透明度按**本软件的窗口分区**调节（不是通用模板）：
   - **背景**：壁纸自身不透明度 / 壁纸高斯模糊 / 背景遮罩（浅色盖白、深色盖黑）
   - **窗口区域**：主区域（终端 / 文件浏览 / 监控）、侧边栏（图标栏 + 会话列表）

@@ -37,7 +37,7 @@ export const SETTINGS_CONSUMERS: Record<string, string> = {
   'app.appearance.backgroundType': 'theme/appearance.ts applyAppearance() + features/background/DynamicBackground.tsx（none/color/image/video/script 分流）',
   'app.appearance.backgroundColor': 'theme/appearance.ts → --t1000-dyn-bg-color；DynamicBackground 纯色层',
   'app.appearance.backgroundVideo': 'DynamicBackground → <video> 循环静音播放（本地来源校验同背景图）',
-  'app.appearance.backgroundScript': 'DynamicBackground → BackgroundScriptRunner（主进程 transpileModule 剥类型后 new Function 执行）',
+  'app.appearance.backgroundScript': 'DynamicBackground → BackgroundScriptRunner（主进程 transpileModule 剥类型，独立沙箱 Worker + OffscreenCanvas 执行）',
   'app.appearance.backgroundFps': 'BackgroundScriptRunner 帧率上限（10~60）',
   'app.appearance.backgroundBlur': 'theme/appearance.ts applyAppearance() → --t1000-bg-blur（静态图与动态层共用的高斯模糊强度）',
   'app.appearance.scale': 'theme/appearance.ts applyAppearance() → --t1000-ui-scale',

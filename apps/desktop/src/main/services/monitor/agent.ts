@@ -465,7 +465,7 @@ export class AgentService {
 
   /**
    * 确保代理可用。返回 null 表示"这台服务器走脚本模式"：
-   * 没装、没 python3、用户拒绝、或刚失败（静默 60s 后才会再试）。
+   * 没装、架构不支持、用户拒绝、或刚失败（静默 60s 后才会再试）。
    */
   async ensure(sessionId: string): Promise<Runtime | null> {
     const runtime = this.runtimes.get(sessionId)
