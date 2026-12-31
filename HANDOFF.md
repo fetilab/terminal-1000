@@ -15,7 +15,7 @@
 GPL-3.0 开源。覆盖 SSH / SFTP / Telnet / 隧道 / VNC / RDP、终端工作区、监控面板、命令补全、
 AI 助手、MCP 服务、并发广播、笔记、加密存储，外加**自研的云同步后端**（`server/`，可自建部署）。
 
-工作目录：`/home/mosfet/dsh1/terminal-1000`
+工作目录：`/home/mosfet/dsh1/_t1000-electron`（git worktree，分支 `fix/electron-0.3.2`；`/home/mosfet/dsh1/terminal-1000` 当前检出于 lua-rewrite 分支，与本 Electron 版无关）
 
 ### GitHub 与发布（2026-11-19 起）
 - 远端：`https://github.com/fetilab/terminal-1000`（public，GPL-3.0），分支 `master`
@@ -40,7 +40,7 @@ AI 助手、MCP 服务、并发广播、笔记、加密存储，外加**自研�
 |---|---|
 | 提交 | 见 `git log --oneline \| wc -l` |
 | 源码规模 | 约 8.5 万行 TS/TSX |
-| 单元测试 | 1794 通过 / 3 失败 / 5 跳过（1802 项，89 文件）。3 项失败是容器限制（无 PTY、以 root 跑权限用例），不是回归；跑法见陷阱 33 |
+| 单元测试 | **1939 通过 / 13 跳过**（1952 项，97 文件通过 / 4 文件跳过）；`pnpm --filter @t1000/desktop test` |
 | typecheck | node 与 web 均 **0 错误** |
 | 整机验收 | `node scripts/acceptance.mjs` → **32 通过 / 0 失败 / 4 跳过**（S21 为新增身份变化端到端） |
 | 代理验收 | `node _verify-agent.mjs` → **29 通过 / 0 失败**（代理安装/隧道取数/卡片稳定/补全弹窗） |
@@ -49,7 +49,7 @@ AI 助手、MCP 服务、并发广播、笔记、加密存储，外加**自研�
 
 ### 复现验证（三条命令）
 ```bash
-cd /home/mosfet/dsh1/terminal-1000/apps/desktop
+cd /home/mosfet/dsh1/_t1000-electron/apps/desktop
 pnpm test                                    # 单元测试
 pnpm typecheck                               # 类型检查
 Xvfb :75 -screen 0 1280x800x24 &             # 验收需要 X
