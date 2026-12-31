@@ -1,7 +1,7 @@
 # terminal-1000 会话交接
 
 面向接手本项目的下一个 agent 会话。读完这一份即可继续，不必回溯历史对话。
-最后更新：2026-11-28
+最后更新：2026-12-31（同步通道由自研 TSC/1 迁移为 TLS；远端监控代理为 Go 静态二进制）
 
 > **子系统专用交接**：RDP 已改成自研协议栈（不再依赖外部 `xfreerdp` 进程），
 > 细节、已打通的字节级结论、以及唯一剩下的剪贴板问题，见
@@ -66,7 +66,7 @@ apps/desktop/             Electron 应用
   src/renderer/           渲染层：features/<功能>/
   scripts/acceptance.mjs  整机验收（通过 CDP 驱动真实应用）
 packages/shared/          ★ 冻结契约：ipc.ts / events.ts / connection.ts / settings.ts / completion.ts
-server/                   ★ 零依赖纯 JS 同步后端（部署在 .187），含 src/tsc1/ 加密通道
+server/                   ★ 零依赖纯 JS 同步后端（部署在 .187），含 src/tls/ TLS 加密通道
 scripts/                 测试夹具（ssh-test-host.mjs 等）
 docs/                    架构、性能目标、部署、协议规范
 ```
@@ -91,9 +91,10 @@ docs/                    架构、性能目标、部署、协议规范
 
 ### 同步后端（`server/`）
 - 零运行时依赖，只需 Node ≥ 22；数据落一个本地目录
-- **HTTP 端口 8787**（给反代用，必须仅回环）+ **TSC/1 加密端口 8788**（公网直连，无反代）
+- **HTTP 端口 8787**（给反代用，必须仅回环）+ **TLS 加密端口 8788**（公网直连，无反代；需 `T1000_TLS_ENABLE=1`）
 - 仅 IPv6 的主机绑定必须用 `::`，`0.0.0.0` 完全不可达
-- 身份指纹：`node server/src/tsc1/identity.js --fingerprint`
+- 证书与证书指纹：首次启用 TLS 在 `<dataDir>/tls/` 生成 `cert.pem` / `key.pem`（0600）；
+  `node server/src/tls/identity.js --fingerprint` 只读打印当前证书 SHA-256 指纹
 - 部署、端口隔离、反代与回滚方式：`docs/SELF-HOSTING.md`
 
 ### 远程执行（dsh-remote）—— 有陷阱
@@ -113,14 +114,27 @@ telnet、forward（本地/远程/动态三类隧道）、pty、vnc、rdp、monit
 ai（BYO-key + 护栏）、mcp（Streaming HTTP + Bearer + 白名单）、sessionlog、settings、sync、
 hotkey、broadcast、quickcmd、system、update、shellIntegration（OSC 133 命令块）。
 
-### 加密同步通道 TSC/1（自研协议）
-- 规范：`docs/SYNC-SECURE-CHANNEL.md`（**改协议必须先改它**）
-- 冻结向量：`docs/fixtures/tsc1-vectors.json` + 生成器 `docs/fixtures/gen-tsc1-vectors.mjs`
-  **向量是两侧独立实现的唯一互操作保证，不要手改**
-- 服务端 `server/src/tsc1/`（零依赖 JS，103 测试）
-- 客户端 `apps/desktop/src/main/services/sync/{protocol,channel,channel-pool}.ts`
-- 信任模型是 **SSH 式 TOFU**：`inspectServer`（只握手拿指纹）→ 用户带外核对 → `trustServer` 钉扎
-- **硬性禁止**"握手失败退回明文 HTTP"（规范 §3.3.1）
+### 加密同步通道 TLS（原 TSC/1 已废弃并移除）
+- 安全模型与自托管说明：`docs/SYNC-SECURE-CHANNEL.md`（**改传输/信任逻辑必须先改它**）
+- 服务端 `server/src/tls/`：
+  - `identity.js`：`openssl` 生成自签 X.509 证书落 `<dataDir>/tls/{cert.pem,key.pem}`（key 0600、目录 0700）；
+    `--fingerprint` 只读打印证书 SHA-256 指纹（raw 32 hex，显示 8 组 4 字符），文件不存在时**不自动生成**
+  - `listener.js`：`node:https.createServer`，与 HTTP 共用同一套路由/鉴权/限流；
+    **TLS 端口剥离 `X-Forwarded-For` 等代理头**，按 socket IP 计限流；单 IP 并发上限与握手超时
+- 环境变量：`T1000_TLS_ENABLE=1`、`T1000_TLS_PORT`（默认 8788）、`T1000_TLS_HOST`（默认 `127.0.0.1`）；
+  兼容旧名 `T1000_TSC1_*`。原 `server/src/tsc1/`、`server/test/tsc1-*.test.js`
+  与 `docs/fixtures/tsc1-vectors.json` / `gen-tsc1-vectors.mjs` 已删除
+- 客户端 `apps/desktop/src/main/services/sync/tls.ts` + `index.ts`：
+  - `sync.transport` 默认 `'tls'`；旧 `'tsc1'` 视作 `'tls'`；旧 `pin.publicKey` 视为未钉扎
+  - 钉扎 `sync.pin = { fingerprint, cert }`；连接用 `https.request` + `ca:[pin.cert]` +
+    `rejectUnauthorized:true`，自定义 `checkServerIdentity` 比对完整证书 SHA-256（不符即 throw）
+- 信任模型是 **SSH 式 TOFU**：`inspectServer`（只 TLS 握手、不发数据，返回 `{ fingerprint, cert }`）→
+  用户带外核对（服务器日志 / `--fingerprint`）→ `trustServer({ fingerprint, cert })` 钉扎；
+  `forgetServer` 写 `pin: null`
+- 错误语义：未钉扎 `UNTRUSTED_SERVER`（`UNAUTHORIZED` + `detail.fingerprint`）；
+  证书不符 `SERVER_IDENTITY_CHANGED`（`FORBIDDEN` + `detail.expected/actual`，界面常驻告警）；
+  非回环明文 HTTP `PLAINTEXT_NOT_ALLOWED`
+- **硬性禁止**"TLS 失败退回明文 HTTP"；明文 HTTP 仅允许回环
 
 ### 渲染层
 连接中心（分组树/搜索/批量）、终端工作区（xterm 6 + 分屏 + 12 项右键菜单 + 高亮装饰）、
@@ -163,8 +177,9 @@ SFTP 浏览器（多选/批量/chmod 对话框/书签/**树/列表双视图**）
   VNC 11 项夹具测试默认运行（真机门控保留）。DES 期望值由 PyCryptodome 独立算出。
   （原来的"假 FreeRDP 客户端"夹具已在 RDP 自研改造中删除，见 `docs/RDP-HANDOFF.md`）
 - **task-37 关闭**：`classifySyncError`/`formatFingerprint` 拆到 `syncError.ts` 并补 8 项单测；
-  删除从错误文案正则抠指纹的兜底；acceptance 新增 **S21**（真起两台不同身份 TSC/1 服务端 →
+  删除从错误文案正则抠指纹的兜底；acceptance 新增 **S21**（真起两台不同身份服务端 →
   钉扎 A 指向 B → 真实 UI 登录 → 断言常驻中间人告警含 expected/actual 且未误判）。
+  （历史：当时 S21 基于自研 TSC/1；TSC/1 已废弃，现改为真实 `startTlsServer` + `tls://127.0.0.1:<port>`）
 - **P2 外观**：`theme/{color,presets,appearance}.ts` 纯函数层 + 5 套自研预设 × 明暗；
   `app.appearance.*` 五字段全注册（面板不说谎约束）；背景图只允许本地来源；无会员门控；
   theme.test.ts 13 项（WCAG AA 对比度、默认预设与 global.css 防漂移）。
@@ -289,9 +304,13 @@ SFTP 浏览器（多选/批量/chmod 对话框/书签/**树/列表双视图**）
     设置页用到时等于没样式 —— 跨 feature 复用的类一律放 `styles/components.css`。
 
 27. **远端监控代理与脚本模式共用 `~/.t1000-monitor` 目录**。版本文件**不能**同名：
-    脚本模式用 `VERSION`，代理用 `agent.version`。撞名时脚本模式会看到代理写的 `2`，
+    脚本模式用 `VERSION`，代理用 `agent.version`。撞名时脚本模式会看到代理写的版本号（如 `3.0.0`），
     判定自己过期 → 每次采集都重装一遍并写回 `1` → 代理永远"版本落后"，
     于是弹窗反复提示升级、升级完还是提示。`agent.test.ts` 里有一条断言守住这两个路径。
+    监控代理是 **Go 单文件静态二进制**（`apps/desktop/agent/main.go`，`CGO_ENABLED=0` 多架构交叉编译，
+    随包压缩内置），安装到远端 `~/.t1000-monitor/t1000-agent`（0700）；`-port 0` 监听 `127.0.0.1`，
+    随机 token 与端口写进 `agent-state.json`（0600），`-idle 900` 空闲 15 分钟退出并删状态文件；
+    卸载会删二进制、`agent.version`、状态与日志。它**不需要远端有 python3 / glibc**。
 28. **`probeAgent` 的返回体必须带 `sessionId`**。渲染层的安装询问弹窗拿到的就是它，
     弹窗里「安装 / 暂不安装 / 不再询问」三个按钮都靠这个 id 继续调 IPC。
     少字段时的报错是 `sessionId: Required`（zod 在 handler 边界拦下来的），
@@ -367,8 +386,8 @@ cd apps/desktop
 pnpm test                                     # 单元测试
 pnpm typecheck                                # 类型检查
 pnpm build                                    # 构建（验收前必须成功，否则跑的是旧产物）
-T1000_TSC1_E2E=<你的域名>:8788 \
-  pnpm vitest run src/main/services/sync/channel.remote.test.ts   # 加密通道真机验收
+T1000_TLS_E2E=<你的域名或IP>:8788 \
+  pnpm vitest run src/main/services/sync/tls.remote.test.ts       # TLS 加密通道真机验收（兼容旧名 T1000_TSC1_E2E）
 
 # 整机验收（需要 X）
 Xvfb :75 -screen 0 1280x800x24 &

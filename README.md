@@ -115,13 +115,19 @@ terminal-1000 是一个**独立实现**的开源项目。它**不是**任何商�
 ### 服务器监控
 - CPU（逐核）、内存、磁盘（分区级读写）、网络、进程、GPU（NVIDIA / AMD）
 - **两种采集通道**，自动选择：
-  - **常驻代理**（推荐）：连接成功后询问是否安装一个单文件 Python 3 代理
-    （`~/.t1000-monitor/agent.py`，仅标准库）。它常驻远端、计数器留在内存里，
-    速率是真增量；桌面端经 **SSH 隧道**（`direct-tcpip`）访问它的 `127.0.0.1` 端口，
-    服务器**不用开任何入站端口**、不用改防火墙。请求带 token 校验，状态文件 `0600`；
-    空闲 15 分钟自动退出；面板里「卸载代理」一键停止并删文件。
-  - **脚本模式**（兼容）：服务器没有 python3、或你选择不装时自动回退，
-    每拍在远端执行一段随包分发的 shell 脚本。功能相同，只是刷新更粗、开销更大。
+  - **常驻代理**（推荐）：连接成功后询问是否安装。代理是 **Go 语言实现的单文件静态可执行程序**
+    （源码 `apps/desktop/agent/main.go`，`CGO_ENABLED=0` 交叉编译 linux/amd64 · arm64 · arm，
+    随包压缩内置，**不依赖 Python、glibc 或任何运行时**），安装到远端
+    `~/.t1000-monitor/t1000-agent`（约 5 MiB，权限 `700`）。它常驻远端、计数器留在内存里，
+    速率是真增量；只监听服务器本机的 `127.0.0.1`（端口由 `-port 0` 交给内核分配），
+    桌面端经 **SSH 隧道**（`direct-tcpip`）访问，服务器**不用开任何入站端口**、不用改防火墙。
+    每次启动传入随机 token 校验，状态写在 `~/.t1000-monitor/agent-state.json`（`0600`）；
+    用 `setsid` / `nohup` 脱离会话启动，日志写 `~/.t1000-monitor/agent.log`；
+    空闲 15 分钟自动退出并清理状态文件；面板里「卸载代理」一键停止并删除远端二进制、
+    状态与日志等文件，回退脚本模式。版本号记在 `agent.version`，落后时提示升级。
+  - **脚本模式**（兼容）：服务器架构没有随包提供（仅 amd64 / arm64 / arm）、你选择不装、
+    或代理启动/健康检查失败时自动回退，每拍在远端执行一段随包分发的 shell 脚本。
+    功能相同，只是刷新更粗、开销更大。
 - 卡片可开关，关闭即停止对应采集；采不到数据的卡片会说明原因（没有 GPU 驱动等），不会整块消失
 
 ### 安全与数据
@@ -130,31 +136,44 @@ terminal-1000 是一个**独立实现**的开源项目。它**不是**任何商�
 - 加密备份导入导出
 - 云同步（可选、自建后端、**零知识**：服务端只存密文，密钥不出本机）
 
-### 同步通道的安全模型（TSC/1）
+### 同步通道的安全模型（TLS）
 
-多端同步默认走自研的 **TSC/1 加密通道**（`docs/SYNC-SECURE-CHANNEL.md`），三条不变量：
+多端同步默认走**标准 TLS 1.2/1.3 加密通道**（Node 内置 `node:https` / `node:tls`，零 npm 依赖；
+详见 [docs/SYNC-SECURE-CHANNEL.md](docs/SYNC-SECURE-CHANNEL.md)），三条不变量：
 
 1. **零知识**：数据在本机用「同步口令」加密后才上传；服务端被攻破也只是密文泄露，
    与备份文件被拿走同级。同步口令与服务端账号口令是两个独立的口令。
-2. **SSH 式信任（TOFU）**：首次连接核对服务端身份指纹（应用内只读探测，不带任何数据），
-   核对后**钉扎**；之后每次连接校验对端出示的身份，不符立即拒绝。
-3. **身份变化 ≠ 首次连接**：已钉扎的服务端换了身份时，界面给出的是**常驻的中间人告警**
-   （附已记录/本次收到两个指纹），而不是"请核对后信任"——这两件事被混淆等于引导用户
-   信任攻击者的密钥。此路径有端到端验收（`scripts/acceptance.mjs` 的 S21）盯防。
+2. **SSH 式信任（TOFU）**：服务端首次启用 TLS 时用 openssl 生成自签 X.509 证书
+   （`<dataDir>/tls/cert.pem` 可公开、`key.pem` 仅 `0600`）。客户端首次连接在应用内
+   **只做 TLS 握手、不发送任何数据**（`inspectServer`），由用户带外核对**证书 SHA-256 指纹**
+   （8 组 4 字符，32 个 hex）后钉扎 `{ fingerprint, cert }`（`trustServer`）；
+   之后每次连接都校验证书与钉扎一致，不符立即拒绝。
+3. **身份变化 ≠ 首次连接**：已钉扎的服务端换了证书时，界面给出的是**常驻的中间人告警**
+   （`SERVER_IDENTITY_CHANGED`，附已记录/本次收到两个指纹），而不是"请核对后信任"——
+   这两件事被混淆等于引导用户信任攻击者的证书。此路径有端到端验收
+   （`scripts/acceptance.mjs` 的 S21）盯防。
 
-握手失败**永不退回明文 HTTP**（规范 §3.3.1）：有退路就有降级攻击。
+TLS 失败**永不退回明文 HTTP**：有退路就有降级攻击。明文 HTTP 仅允许回环地址，
+非回环地址的明文请求会被直接拒绝（`PLAINTEXT_NOT_ALLOWED`）。TLS 之上仍是
+`/api/v1/*` JSON + Bearer token，路由/鉴权/限流与 HTTP 共用；TLS 端口不采信
+`X-Forwarded-For`。
+
+> 早期自研的 TSC/1 加密通道及其冻结测试向量已废弃并移除（历史与边界见安全文档）。
 
 ### 自建同步后端
 
 同步是可选功能；不配置就是纯本地应用。要启用时自己跑 `server/`（零依赖纯 JS）：
 
 ```bash
-cd server && node src/index.js   # 默认 HTTP 8787（仅回环）+ TSC/1 8788（可公网）
+cd server && node src/index.js                            # 默认 HTTP 8787（仅回环）
+T1000_TLS_ENABLE=1 T1000_TLS_HOST=:: node src/index.js    # 再加 TLS 8788（可公网直连）
 ```
 
 - 只依赖 Node ≥ 22，无 npm 依赖；数据落本地目录，账号/令牌/密文 blob 三类记录
+- TLS 首次启动用 openssl 自动生成自签证书（`<dataDir>/tls/cert.pem`、`key.pem`），
+  启动日志打印证书指纹；也可随时用 `node server/src/tls/identity.js --fingerprint` 查看
 - 单机部署、反代、端口隔离、systemd 与指纹核对流程见 [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md)
-- 协议规范与威胁模型见 [docs/SYNC-SECURE-CHANNEL.md](docs/SYNC-SECURE-CHANNEL.md)
+- 安全模型与威胁边界见 [docs/SYNC-SECURE-CHANNEL.md](docs/SYNC-SECURE-CHANNEL.md)
 
 ### 扩展
 - AI 助手（BYO-key，支持 OpenAI / Anthropic 兼容接口）
@@ -213,7 +232,7 @@ cd server && node src/index.js   # 默认 HTTP 8787（仅回环）+ TSC/1 8788�
 
 ## 技术栈
 
-Electron · React · TypeScript · xterm.js · ssh2 · node-pty · better-sqlite3 · Monaco
+Electron · React · TypeScript · xterm.js · ssh2 · node-pty · better-sqlite3 · Monaco · Go（远端监控代理）
 
 详见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
@@ -278,7 +297,7 @@ terminal-1000/
 │   ├── src/main/            主进程：IPC 路由 + 各业务服务（ssh / sftp / pty / store …）
 │   ├── src/preload/         contextBridge 暴露的 API
 │   ├── src/renderer/src/    React 界面（app / features / components / styles / theme）
-│   ├── agent/               远端监控采集器（Go，独立编译）
+│   ├── agent/               远端监控代理（Go 单文件静态二进制，build.sh 交叉编译）
 │   ├── build/               打包资源：图标、desktop 文件、flatpak / pacman 元数据
 │   ├── vendor/              内置第三方运行时（kitty-vt-wasm）
 │   └── scripts/             应用级构建与验收脚本
@@ -336,7 +355,7 @@ terminal-1000/
 | [SECURITY.md](SECURITY.md) | 安全模型、已知边界、漏洞报告 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 开发环境、提交规范、许可证头 |
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | 行为准则 |
-| [docs/](docs/) | 同步协议规范（TSC/1）、部署手册、性能目标 |
+| [docs/](docs/) | 同步安全模型（TLS）、部署手册、性能目标 |
 | [docs/background-scripts.md](docs/background-scripts.md) | 动态背景 TS 脚本开发指南（契约、内置示例、发布） |
 
 ## 贡献
