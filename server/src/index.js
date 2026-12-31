@@ -18,7 +18,7 @@ import { createServer as createHttpServer } from 'node:http'
 import * as accounts from './accounts.js'
 import * as blobs from './blobs.js'
 import { checkAllowed, recordAttempt } from './ratelimit.js'
-import { startTsc1Server, tsc1Host, tsc1Port } from './tsc1/listener.js'
+import { handleRequest } from './http-handler.js'
 import {
   HttpError,
   clientIp,
@@ -27,12 +27,9 @@ import {
   listenHost,
   listenPort,
   nowIso,
-  readBody,
-  sendError,
-  sendJson,
 } from './util.js'
-
-const MAX_BODY_BYTES = Number(process.env.T1000_MAX_BODY_BYTES ?? 256 * 1024 * 1024)
+import { formatFingerprint } from './tls/identity.js'
+import { startTlsServer, tlsEnabled, tlsHost, tlsPort } from './tls/listener.js'
 
 /** 从请求头取 Bearer 令牌 */
 function bearerToken(req) {
@@ -137,17 +134,6 @@ function log(...args) {
   console.log(`[${nowIso()}]`, ...args)
 }
 
-/** 安全响应头（每个响应都发） */
-function applySecurityHeaders(res) {
-  res.setHeader('x-content-type-options', 'nosniff')
-  res.setHeader('x-frame-options', 'DENY')
-  res.setHeader('referrer-policy', 'no-referrer')
-  res.setHeader('cache-control', 'no-store')
-  if (process.env.T1000_TRUST_PROXY === '1') {
-    res.setHeader('strict-transport-security', 'max-age=31536000; includeSubDomains')
-  }
-}
-
 /**
  * 认证类接口限流。
  *
@@ -202,12 +188,12 @@ function noteAuthAttempt(req, body, success) {
 /**
  * 请求分发（**协议无关**）。
  *
- * 只依赖 `reqr` 这个描述符，不依赖 node:http 的对象。这样 HTTP 与 TSC/1
- * 加密通道可以**共用同一套路由/鉴权/限流** —— 抄第二份就会长出两套行为，
+ * 只依赖 `reqr` 这个描述符，不依赖 node:http 的对象。这样 HTTP 与 TLS
+ * 通道可以**共用同一套路由/鉴权/限流** —— 抄第二份就会长出两套行为，
  * 迟早不一致（这正是任务卡明确禁止的）。
  *
  * 路由处理函数仍按原签名 `(req, res, body, ctx, params)` 调用，
- * 其中 `req`/`res` 由各传输自己提供（TSC/1 传最小 stub）。
+ * 其中 `req`/`res` 由各传输自己提供。
  */
 export async function dispatch(reqr) {
   const { method, path, body, req, res } = reqr
@@ -243,45 +229,10 @@ export async function dispatch(reqr) {
   throw new HttpError(404, 'NOT_FOUND', `未知接口: ${method} ${path}`)
 }
 
-/** HTTP 传输层：把 node 的 req/res 适配成 dispatch 的描述符 */
-async function handle(req, res) {
-  const url = new URL(req.url ?? '/', 'http://[::1]')
-  const path = url.pathname
-
-  applySecurityHeaders(res)
-
-  // 非读操作才需要 body
-  const needsBody = req.method === 'POST' || req.method === 'PUT'
-  const body = needsBody ? await readBody(req, MAX_BODY_BYTES) : undefined
-  sendJson(res, 200, await dispatch({ method: req.method, path, body, req, res }))
-}
-
 /** 创建服务实例（测试可直接用，不占用固定端口） */
 export function createServer() {
   return createHttpServer((req, res) => {
-    const started = Date.now()
-    const method = req.method ?? 'GET'
-    const path = (req.url ?? '/').split('?')[0]
-
-    handle(req, res).then(
-      () => {
-        // 只记录方法/路径/状态/耗时 —— 绝不记录请求体
-        if (path !== '/api/v1/health') {
-          log(`${method} ${path} ${res.statusCode} ${Date.now() - started}ms`)
-        }
-      },
-      (err) => {
-        const status = err instanceof HttpError ? err.status : 500
-        if (status >= 500) {
-          log(`ERROR ${method} ${path}`, err instanceof Error ? err.message : String(err))
-        }
-        if (status === 429 && err && typeof err.retryAfterSec === 'number') {
-          res.setHeader('retry-after', String(err.retryAfterSec))
-        }
-        if (!res.headersSent) sendError(res, err)
-        else res.end()
-      },
-    )
+    handleRequest(req, res, { dispatch, log })
   })
 }
 
@@ -307,28 +258,28 @@ function main() {
     }
   })
 
-  // TSC/1 加密通道：与 HTTP **并存**，独立端口。
-  // HTTP 保留给反代/本机兼容，不删。默认关闭，需显式 T1000_TSC1_ENABLE=1。
-  let tsc1 = null
-  if (process.env.T1000_TSC1_ENABLE === '1') {
-    startTsc1Server({ dispatch, log, dataDir: dir }).then(
+  // TLS 加密通道：与 HTTP **并存**，独立端口。
+  // HTTP 保留给反代/本机兼容，不删。默认关闭，需显式 T1000_TLS_ENABLE=1。
+  let tls = null
+  if (tlsEnabled()) {
+    startTlsServer({ dispatch, log, dataDir: dir }).then(
       (r) => {
-        tsc1 = r.server
-        log(`  TSC/1 指纹: ${r.identity.fingerprint}`)
+        tls = r.server
+        log(`  TLS 证书指纹: ${formatFingerprint(r.identity.fingerprint)}`)
         log(`     客户端首次连接会提示核对这个指纹（TOFU），请通过另一条渠道核对`)
       },
       (err) => {
-        log(`  ⚠️  TSC/1 启动失败: ${err instanceof Error ? err.message : String(err)}`)
+        log(`  ⚠️  TLS 启动失败: ${err instanceof Error ? err.message : String(err)}`)
       },
     )
   } else {
-    log(`  TSC/1 未启用（设 T1000_TSC1_ENABLE=1 开启加密通道，独立端口 ${tsc1Host()}:${tsc1Port()}）`)
+    log(`  TLS 未启用（设 T1000_TLS_ENABLE=1 开启 TLS 通道，独立端口 ${tlsHost()}:${tlsPort()}）`)
   }
 
   // systemd 停止服务时优雅退出，避免写坏文件
   const shutdown = (signal) => {
     log(`收到 ${signal}，正在关闭…`)
-    tsc1?.close()
+    tls?.close()
     server.close(() => {
       log('已关闭')
       process.exit(0)
