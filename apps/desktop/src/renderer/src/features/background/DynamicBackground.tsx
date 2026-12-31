@@ -45,7 +45,9 @@ export function DynamicBackground(): React.JSX.Element | null {
     const timer = window.setTimeout(() => {
       if (cancelled) return
       runner = new BackgroundScriptRunner(host, scriptSource, fps)
-      void runner.start().catch((err) => console.error('[背景脚本] 装载失败：', err))
+      void runner.start().catch((err) => {
+        if (!cancelled) console.error('[背景脚本] 装载失败：', err)
+      })
     }, SWITCH_DEBOUNCE_MS)
     return () => {
       cancelled = true

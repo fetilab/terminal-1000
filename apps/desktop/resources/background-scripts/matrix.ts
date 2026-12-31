@@ -18,7 +18,7 @@ let drops: Drop[] = []
 let lastW = 0
 
 export default function frame(api: {
-  ctx: CanvasRenderingContext2D
+  ctx: OffscreenCanvasRenderingContext2D
   width: number
   height: number
   dt: number

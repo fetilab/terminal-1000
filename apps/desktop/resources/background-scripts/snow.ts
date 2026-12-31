@@ -16,7 +16,7 @@ let flakes: Flake[] = []
 let seededFor = 0
 
 export default function frame(api: {
-  ctx: CanvasRenderingContext2D
+  ctx: OffscreenCanvasRenderingContext2D
   width: number
   height: number
   dt: number

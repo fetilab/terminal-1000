@@ -10,7 +10,7 @@ const R2 = 2
 const K2 = 5
 
 export default function frame(api: {
-  ctx: CanvasRenderingContext2D
+  ctx: OffscreenCanvasRenderingContext2D
   width: number
   height: number
   time: number

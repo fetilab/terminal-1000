@@ -5,8 +5,9 @@
  * 动态背景脚本运行时。
  *
  * 脚本以 TypeScript 源码形态存在（内置脚本随包分发、自定义脚本用户自选），
- * 主进程用 typescript 包做类型剥离（transpileModule），渲染层拿到 CommonJS 后
- * `new Function` 执行。脚本契约见 docs/background-scripts.md：
+ * 主进程用 typescript 包做类型剥离（transpileModule），渲染层把已转译的
+ * CommonJS 与一块 transfer 出去的 OffscreenCanvas 交给**独立 Worker**
+ * （backgroundWorker.ts）执行 + 渲染。脚本契约见 docs/background-scripts.md：
  *
  * ```ts
  * export default function frame(api: FrameInfo): void
@@ -14,24 +15,27 @@
  * export default { frame(api): void, dispose?(): void }
  * ```
  *
- * 错误围栏：脚本抛错不会影响主界面 —— 单帧异常打一次日志后跳过，连续失败直接停机。
+ * 安全边界：脚本在 Worker 全局里运行，拿不到 window/document/window.t1000/IPC/DOM；
+ * Worker bootstrap 还会遮蔽网络与会话类全局。**绝不**回退到主线程执行 ——
+ * Worker 或 OffscreenCanvas 不可用时直接报错不渲染。
+ *
+ * 错误围栏：脚本抛错不会影响主界面 —— 单帧异常打一次日志后跳过，连续失败 30 次停机。
  */
 
-export interface BackgroundFrameInfo {
-  ctx: CanvasRenderingContext2D
-  canvas: HTMLCanvasElement
-  width: number
-  height: number
-  /** 距上一帧的秒数（帧率无关） */
-  dt: number
-  /** 距脚本启动的秒数 */
-  time: number
-}
+import {
+  computeCanvasSize,
+  type BackgroundFrameInfo,
+  type BackgroundWorkerRequest,
+  type BackgroundWorkerResponse,
+} from './backgroundProtocol'
+// 用 `?worker&inline` 让 Vite 把 Worker 打成内联脚本并以 blob URL 启动：
+// blob Worker 会继承页面的 CSP（script-src 'self' blob:，无 unsafe-eval），
+// 因此在 Worker 里 new Function / eval / data: 动态 import 都会被 CSP 拦下。
+// 若直接以 file:// 资源启动 Worker，实测它不继承 CSP，脚本就能用
+// `new Function` 拼出含动态 import 的代码绕过全局遮蔽。
+import BackgroundWorker from './backgroundWorker?worker&inline'
 
-interface BackgroundModule {
-  frame?: (api: BackgroundFrameInfo) => void
-  dispose?: () => void
-}
+export type { BackgroundFrameInfo } from './backgroundProtocol'
 
 const COMPILE_CACHE_MAX = 4
 const compileCache = new Map<string, { js: string; mtimeMs: number }>()
@@ -54,120 +58,167 @@ async function loadCompiled(source: string): Promise<string> {
   return res.js
 }
 
-async function instantiate(js: string): Promise<BackgroundModule> {
-  // CSP 是 `script-src 'self' blob:` —— `new Function` 会被 EvalError 挡掉
-  //（"Evaluating a string as JavaScript violates CSP"）。所以这里把 CJS 输出
-  // 包成 ES module 文本走 **blob URL 动态 import**：blob 在白名单里，
-  // 且是真正的模块加载，不是 eval。
-  const src =
-    'const module = { exports: {} };\n' +
-    'const exports = module.exports;\n' +
-    js +
-    '\nexport default (module.exports && module.exports.default !== undefined) ? module.exports.default : module.exports;\n'
-  const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }))
-  try {
-    const mod = (await import(/* @vite-ignore */ url)) as { default?: unknown }
-    const def = mod.default
-    if (typeof def === 'function') return { frame: def as (api: BackgroundFrameInfo) => void }
-    return (def ?? {}) as BackgroundModule
-  } finally {
-    URL.revokeObjectURL(url)
-  }
-}
-
-/** 一个正在运行的脚本实例（画布 + 循环 + 生命周期） */
+/** 一个正在运行的脚本实例（画布 + Worker + 生命周期） */
 export class BackgroundScriptRunner {
   private readonly canvas: HTMLCanvasElement
-  private readonly ctx: CanvasRenderingContext2D
-  private raf = 0
-  private lastFrameAt = 0
-  private startedAt = 0
-  private mod: BackgroundModule | null = null
-  private consecutiveErrors = 0
-  private errorLogged = false
+  private worker: Worker | null = null
+  private pending: { resolve: () => void; reject: (err: Error) => void } | null = null
+  private lastWidth = 0
+  private lastHeight = 0
   private disposed = false
   private readonly fps: number
   private resizeObs: ResizeObserver | null = null
+  private terminateTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(
     private readonly host: HTMLElement,
     private readonly source: string,
     fps: number,
   ) {
+    if (typeof Worker === 'undefined') {
+      throw new Error('当前环境不支持 Web Worker，无法在沙箱中运行背景脚本')
+    }
+    if (typeof OffscreenCanvas === 'undefined') {
+      throw new Error('当前环境不支持 OffscreenCanvas，无法安全运行背景脚本')
+    }
     this.canvas = document.createElement('canvas')
     this.canvas.className = 't1000-dynbg__canvas'
+    if (typeof this.canvas.transferControlToOffscreen !== 'function') {
+      throw new Error('当前环境不支持 OffscreenCanvas 控制权转移，无法安全运行背景脚本')
+    }
     host.appendChild(this.canvas)
-    const ctx = this.canvas.getContext('2d')
-    if (!ctx) throw new Error('背景脚本画布初始化失败')
-    this.ctx = ctx
     this.fps = fps
   }
 
   async start(): Promise<void> {
     const js = await loadCompiled(this.source)
     if (this.disposed) return
-    this.mod = await instantiate(js)
-    this.measure()
+    const { width, height } = computeCanvasSize(
+      this.host.clientWidth,
+      this.host.clientHeight,
+      window.devicePixelRatio || 1,
+    )
+    this.lastWidth = width
+    this.lastHeight = height
+    this.canvas.width = width
+    this.canvas.height = height
+    const offscreen = this.canvas.transferControlToOffscreen()
+    const worker = new BackgroundWorker({ name: 'background-script' })
+    this.worker = worker
+    worker.onmessage = (ev: MessageEvent<BackgroundWorkerResponse>): void => {
+      this.handleMessage(ev.data)
+    }
+    worker.onerror = (ev: ErrorEvent): void => {
+      const message = ev.message || 'Worker 运行时异常'
+      console.error('[背景脚本] Worker 异常：', message)
+      this.pending?.reject(new Error(message))
+      this.pending = null
+      this.terminateWorker()
+    }
     this.resizeObs = new ResizeObserver(() => this.measure())
     this.resizeObs.observe(this.host)
-    this.startedAt = performance.now()
-    this.lastFrameAt = this.startedAt
-    this.tick()
+    await new Promise<void>((resolve, reject) => {
+      if (this.disposed) {
+        reject(Object.assign(new Error('背景脚本已停止'), { name: 'AbortError' }))
+        return
+      }
+      this.pending = { resolve, reject }
+      worker.postMessage(
+        {
+          type: 'init',
+          canvas: offscreen,
+          js,
+          width,
+          height,
+          fps: this.fps,
+        } satisfies BackgroundWorkerRequest,
+        [offscreen],
+      )
+    })
+  }
+
+  private handleMessage(msg: BackgroundWorkerResponse): void {
+    switch (msg.type) {
+      case 'ready':
+        this.pending?.resolve()
+        this.pending = null
+        return
+      case 'fatal':
+        this.pending?.reject(new Error(msg.message))
+        this.pending = null
+        this.terminateWorker()
+        return
+      case 'frame-error':
+        console.error('[背景脚本] 运行失败，连续失败 30 次后停机：', msg.message)
+        return
+      case 'halted':
+        console.error('[背景脚本] 连续失败，已停止渲染')
+        return
+      case 'disposed':
+        this.terminateWorker()
+        return
+      default:
+        return
+    }
   }
 
   /** 画布按宿主的物理像素尺寸铺满（cover 裁切语义在脚本里自己处理） */
   private measure(): void {
-    const dpr = Math.max(1, window.devicePixelRatio || 1)
-    const w = Math.max(1, Math.round(this.host.clientWidth * dpr))
-    const h = Math.max(1, Math.round(this.host.clientHeight * dpr))
-    if (this.canvas.width !== w || this.canvas.height !== h) {
-      this.canvas.width = w
-      this.canvas.height = h
+    if (this.disposed) return
+    const { width, height } = computeCanvasSize(
+      this.host.clientWidth,
+      this.host.clientHeight,
+      window.devicePixelRatio || 1,
+    )
+    if (width === this.lastWidth && height === this.lastHeight) return
+    this.lastWidth = width
+    this.lastHeight = height
+    this.post({ type: 'resize', width, height })
+  }
+
+  private post(msg: BackgroundWorkerRequest): void {
+    if (!this.worker) return
+    try {
+      this.worker.postMessage(msg)
+    } catch {
+      /* Worker 已终止 */
     }
   }
 
-  private tick = (): void => {
-    if (this.disposed || !this.mod) return
-    this.raf = requestAnimationFrame(this.tick)
-    const now = performance.now()
-    const interval = 1000 / this.fps
-    if (now - this.lastFrameAt < interval) return // 帧率上限
-    const dt = Math.min(0.25, (now - this.lastFrameAt) / 1000)
-    this.lastFrameAt = now
-    const frame = this.mod.frame
-    if (!frame) return
+  private terminateWorker(): void {
+    if (this.terminateTimer !== null) {
+      clearTimeout(this.terminateTimer)
+      this.terminateTimer = null
+    }
+    const worker = this.worker
+    this.worker = null
+    if (!worker) return
     try {
-      frame({
-        ctx: this.ctx,
-        canvas: this.canvas,
-        width: this.canvas.width,
-        height: this.canvas.height,
-        dt,
-        time: (now - this.startedAt) / 1000,
-      })
-      this.consecutiveErrors = 0
-    } catch (err) {
-      this.consecutiveErrors += 1
-      if (!this.errorLogged) {
-        console.error('[背景脚本] 运行失败，连续失败 30 次后停机：', err)
-        this.errorLogged = true
-      }
-      if (this.consecutiveErrors >= 30) {
-        console.error('[背景脚本] 连续失败，已停止渲染')
-        cancelAnimationFrame(this.raf)
-        this.raf = 0
-      }
+      worker.terminate()
+    } catch {
+      /* 忽略 */
     }
   }
 
   dispose(): void {
+    if (this.disposed) return
     this.disposed = true
-    if (this.raf !== 0) cancelAnimationFrame(this.raf)
     this.resizeObs?.disconnect()
-    try {
-      this.mod?.dispose?.()
-    } catch (err) {
-      console.warn('[背景脚本] dispose 失败（忽略）：', err)
+    this.resizeObs = null
+    if (this.pending) {
+      const pending = this.pending
+      this.pending = null
+      pending.reject(Object.assign(new Error('背景脚本已停止'), { name: 'AbortError' }))
+    }
+    const worker = this.worker
+    if (worker) {
+      // 先让 Worker 跑脚本的 dispose 钩子并自行 close；200ms 内没退出就强杀。
+      try {
+        worker.postMessage({ type: 'dispose' } satisfies BackgroundWorkerRequest)
+      } catch {
+        /* 忽略 */
+      }
+      this.terminateTimer = setTimeout(() => this.terminateWorker(), 200)
     }
     this.canvas.remove()
   }
