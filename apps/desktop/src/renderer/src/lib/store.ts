@@ -1847,71 +1847,84 @@ export async function connectTo(connection: UiConnection): Promise<TerminalTab |
   // 带机密的连接必须先解锁：重启后库是锁定态，连接列表里机密字段是掩码缓存，
   // 直接发起连接会把 `__LOCKED__` 当凭据喂给 ssh2（报 Cannot parse privateKey 等）。
   // 主进程会按 id 取权威解密记录，但前提是库已解锁 —— 这里就地弹窗引导。
+  let effective: UiConnection = connection
   if (hasCredential(connection as unknown as Record<string, unknown>)) {
     const unlocked = await ensureUnlocked('这条连接使用口令/私钥认证，需要先解锁本地库读取凭据。')
     if (!unlocked) {
       toast.warn('本地库未解锁，已取消连接')
       return null
     }
+    // 解锁后重新取权威记录：调用方传入的 connection 可能是解锁前加载的掩码缓存
+    // （例如 `password: '__LOCKED__'`），不能继续拿它去连接或回写元数据。
+    try {
+      const fresh = await invoke<'store', 'getConnection', { id: string }, UiConnection>(
+        'store',
+        'getConnection',
+        { id: connection.id },
+      )
+      if (fresh?.id) effective = fresh
+    } catch {
+      // 取不到就继续用原对象；主进程 withFreshSecrets 仍会兜底
+    }
   }
 
   const kind: TabKind =
-    connection.kind === 'telnet'
+    effective.kind === 'telnet'
       ? 'telnet'
-      : connection.kind === 'vnc'
+      : effective.kind === 'vnc'
         ? 'vnc'
-        : connection.kind === 'rdp'
+        : effective.kind === 'rdp'
           ? 'rdp'
-          : connection.kind === 'tunnel'
+          : effective.kind === 'tunnel'
             ? 'tunnel'
             : 'ssh'
 
   const tab = makeTab({
     kind,
-    title: connection.name,
-    subtitle: connectionAddress(connection),
-    connectionId: connection.id,
+    title: effective.name,
+    subtitle: connectionAddress(effective),
+    connectionId: effective.id,
     state: 'connecting',
     // telnet 连接没有 options.encoding（是另一个类型），只有 ssh 才有
     encoding:
-      (connection.kind === 'ssh' ? (connection.options?.encoding as TerminalEncoding) : undefined) ??
+      (effective.kind === 'ssh' ? (effective.options?.encoding as TerminalEncoding) : undefined) ??
       'utf-8',
   })
   setState((s) => ({ tabs: [...s.tabs, tab], activeTabId: tab.tabId, view: 'console' }))
 
   try {
-    if (connection.kind === 'vnc') {
+    if (effective.kind === 'vnc') {
       const res = await invoke<'vnc', 'connect', { connection: UiConnection }, { sessionId: string }>(
         'vnc',
         'connect',
-        { connection },
+        { connection: effective },
       )
       if (res?.sessionId) {
         updateTab(tab.tabId, { sessionId: res.sessionId, state: 'ready' })
-        touchConnection(connection.id)
+        touchConnection(effective.id)
       }
-    } else if (connection.kind === 'rdp') {
+    } else if (effective.kind === 'rdp') {
       // 失败时**必须保留原文**：缺 FreeRDP 的报错里带安装命令，要在界面上原样展示
       const res = await invoke<'rdp', 'connect', { connection: UiConnection }, { sessionId: string }>(
         'rdp',
         'connect',
-        { connection },
+        { connection: effective },
       )
       if (res?.sessionId) {
         updateTab(tab.tabId, { sessionId: res.sessionId, state: 'ready' })
-        touchConnection(connection.id)
+        touchConnection(effective.id)
       }
-    } else if (connection.kind === 'tunnel') {
+    } else if (effective.kind === 'tunnel') {
       const res = await invoke<
         'forward',
         'open',
         { tunnel: UiConnection },
         { tunnelId: string }
-      >('forward', 'open', { tunnel: connection })
+      >('forward', 'open', { tunnel: effective })
       if (res?.tunnelId) {
         // 隧道用运行期 tunnelId 当作会话标识，后续 close/状态事件都按它匹配
         updateTab(tab.tabId, { sessionId: res.tunnelId, state: 'ready' })
-        touchConnection(connection.id)
+        touchConnection(effective.id)
       }
     } else {
       // Telnet 没有 shell 通道，但对接网络设备的用法和终端一致，所以复用同一套标签/终端
@@ -1920,19 +1933,19 @@ export async function connectTo(connection: UiConnection): Promise<TerminalTab |
         'connect',
         { connection: UiConnection },
         { sessionId: string }
-      >(connection.kind === 'telnet' ? 'telnet' : 'ssh', 'connect', { connection })
+      >(effective.kind === 'telnet' ? 'telnet' : 'ssh', 'connect', { connection: effective })
       if (res?.sessionId) {
         // 连接即开监控：先探测远端代理（可装则弹窗询问），再按代理/脚本采集。
         // 右栏只是展示面 —— 不因面板开着与否决定采不采集
         updateTab(tab.tabId, { sessionId: res.sessionId, state: 'ready', monitorOpen: true })
         void beginSessionMonitoring(res.sessionId)
-        touchConnection(connection.id)
+        touchConnection(effective.id)
       }
     }
   } catch (err) {
     const message = errorText(err)
     updateTab(tab.tabId, { state: 'failed', message })
-    toast.error(`连接 ${connection.name} 失败：${message}`)
+    toast.error(`连接 ${effective.name} 失败：${message}`)
   }
   // 返回建立后的标签快照（带 sessionId），供并发分组/测试钩子精确拿到本次会话，
   // 而不是从 tabs 末尾或按 connectionId 反查 —— 同一连接多开后旧会话会串。

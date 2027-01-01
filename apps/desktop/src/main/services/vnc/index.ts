@@ -26,6 +26,7 @@ import { Events, type ConnectionState, type VncConnection } from '@t1000/shared'
 import { AppError, parseInput } from '../../errors'
 import type { IpcContext, IpcHandler } from '../../ipc/router'
 import { RfbProtocol, type RfbEvent } from './rfb'
+import { withFreshSecrets } from '../store/fresh-secrets'
 
 /** RFB 一帧里的一个矩形（桌面 Electron 走 Uint8Array，Android/Node 走 base64） */
 export interface VncFrameRect {
@@ -522,12 +523,15 @@ function getManager(ctx: IpcContext): VncManager {
 export const vncHandlers: Record<string, IpcHandler> = {
   connect: (payload, ctx) => {
     const { connection } = parseInput(connectSchema, payload)
-    const result = getManager(ctx).connect(connection as unknown as VncConnection)
+    // 凭据保鲜：重启后库未解锁时加载的连接对象带着 `__LOCKED__` 掩码缓存；
+    // 解锁后首次连接必须按 id 回库取权威明文，不能把掩码当 VNC 密码发出去。
+    const fresh = withFreshSecrets(connection as unknown as VncConnection)
+    const result = getManager(ctx).connect(fresh)
     // scaleViewport / clipViewport 是渲染层行为，这里原样回给 UI
     return {
       ...result,
-      scaleViewport: connection.scaleViewport === true,
-      clipViewport: connection.clipViewport === true,
+      scaleViewport: fresh.scaleViewport === true,
+      clipViewport: fresh.clipViewport === true,
     }
   },
 
