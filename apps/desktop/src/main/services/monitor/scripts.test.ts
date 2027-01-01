@@ -19,24 +19,36 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { defaultSettings } from './collector'
 import { parseCollectorOutput } from './parser'
 import {
+  COLLECTOR_PS1,
   COLLECTOR_SCRIPT,
   DEFAULT_FAILURE_PAUSE_THRESHOLD,
+  DEFAULT_PROCESS_LIMIT,
+  DETECT_WINDOWS_SENTINEL,
   HEREDOC_MARKER,
   INSTALL_OK_SENTINEL,
   MODULE_BY_CARD,
   MONITOR_MODULES,
+  PS_SCRIPT_VERSION,
   REMOTE_DIR,
   REMOTE_SCRIPT_PATH,
   REMOTE_VERSION_PATH,
   SCRIPT_VERSION,
   VERSION_MISSING_SENTINEL,
+  WIN_DIR_NAME,
+  WIN_SCRIPT_NAME,
+  WIN_VERSION_NAME,
   collectCommand,
+  decodePsCommand,
+  detectPlatformCommand,
   installCommand,
   modulesForCards,
   needsInstall,
   parseRemoteVersion,
   scriptDeclaredVersion,
   versionCheckCommand,
+  windowsCollectCommand,
+  windowsInstallCommands,
+  windowsVersionCheckCommand,
 } from './scripts'
 
 const hasBinary = (name: string): boolean => {
@@ -46,6 +58,7 @@ const hasBinary = (name: string): boolean => {
 }
 const hasSh = hasBinary('sh')
 const hasBusybox = hasBinary('busybox')
+const hasPwsh = hasBinary('pwsh')
 
 describe('常量与脚本正文一致性', () => {
   it('脚本内声明的 VERSION 与 SCRIPT_VERSION 同步', () => {
@@ -92,6 +105,9 @@ describe('版本比对协议', () => {
     expect(needsInstall('0')).toBe(true)
     expect(needsInstall(null)).toBe(true)
     expect(needsInstall('')).toBe(true)
+    // Windows 路径显式传 PS_SCRIPT_VERSION（两套版本号相互独立）
+    expect(needsInstall(PS_SCRIPT_VERSION, PS_SCRIPT_VERSION)).toBe(false)
+    expect(needsInstall(SCRIPT_VERSION, PS_SCRIPT_VERSION)).toBe(true)
   })
 
   it('版本探测是单条命令，不依赖 SFTP', () => {
@@ -202,7 +218,11 @@ describe.skipIf(!hasSh)('脚本语法（sh -n）', () => {
 const canRunOnHost = hasSh && process.platform === 'linux'
 const workDir = canRunOnHost ? mkdtempSync(join(tmpdir(), 't1000-monitor-test-')) : ''
 const scriptPath = workDir ? join(workDir, 'collect.sh') : ''
-if (workDir) writeFileSync(scriptPath, COLLECTOR_SCRIPT, 'utf8')
+const psScriptPath = workDir ? join(workDir, 'collect.ps1') : ''
+if (workDir) {
+  writeFileSync(scriptPath, COLLECTOR_SCRIPT, 'utf8')
+  writeFileSync(psScriptPath, COLLECTOR_PS1, 'utf8')
+}
 
 afterAll(() => {
   if (workDir) rmSync(workDir, { recursive: true, force: true })
@@ -321,5 +341,130 @@ describe.skipIf(!canRunOnHost)('脚本真执行（本机 /proc，临时目录）
 describe('默认阈值常量', () => {
   it('默认失败暂停阈值是 3', () => {
     expect(DEFAULT_FAILURE_PAUSE_THRESHOLD).toBe(3)
+  })
+})
+
+// ── Windows PowerShell 采集 ──────────────────────────────────────────────────
+
+describe('Windows PowerShell 脚本正文', () => {
+  it('COLLECTOR_PS1 是纯 ASCII（Windows PowerShell 5.1 按 ANSI 读无 BOM 文件）', () => {
+    expect(/[^\x00-\x7F]/.test(COLLECTOR_PS1)).toBe(false)
+  })
+
+  it('COLLECTOR_PS1 含参数/env 兼容、全部模块的 WMI 线索与 warnings 通道', () => {
+    expect(COLLECTOR_PS1).toContain('param(')
+    expect(COLLECTOR_PS1).toContain('$env:T1000_MODULES')
+    expect(COLLECTOR_PS1).toContain('$env:T1000_PROC_LIMIT')
+    expect(COLLECTOR_PS1).toContain('ConvertTo-Json')
+    for (const clue of [
+      'Win32_OperatingSystem',
+      'Win32_ComputerSystem',
+      'Win32_Processor',
+      'Win32_PerfFormattedData_PerfOS_Processor',
+      'Win32_PageFileUsage',
+      'Win32_PerfFormattedData_Tcpip_NetworkInterface',
+      'Win32_PerfRawData_Tcpip_NetworkInterface',
+      'Win32_LogicalDisk',
+      'Win32_PerfFormattedData_PerfDisk_PhysicalDisk',
+      'Win32_PerfFormattedData_PerfProc_Process',
+      'Win32_Process',
+      'Win32_VideoController',
+    ]) {
+      expect(COLLECTOR_PS1).toContain(clue)
+    }
+    expect(COLLECTOR_PS1).toContain('Add-Warn')
+    expect(COLLECTOR_PS1).toContain('$out.warnings')
+    // 版本探测靠首行标记识别「脚本损坏但版本文件还在」的残局
+    expect(COLLECTOR_PS1.split('\n')[0]).toContain('terminal-1000')
+  })
+})
+
+describe('Windows 命令生成（EncodedCommand，兼容 cmd/PowerShell 默认 shell）', () => {
+  it('探测命令：输出 Windows 哨兵，单条命令行 < 8191（cmd.exe 上限）', () => {
+    const cmd = detectPlatformCommand()
+    expect(cmd).toMatch(
+      /^powershell\.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand [A-Za-z0-9+/=]+$/,
+    )
+    expect(cmd).not.toContain('\n')
+    expect(cmd.length).toBeLessThan(8191)
+    expect(decodePsCommand(cmd)).toContain(DETECT_WINDOWS_SENTINEL)
+  })
+
+  it('Windows 版本检查：引用 collect.ps1 与 ps.version，缺失输出哨兵；不碰 Linux 的 VERSION', () => {
+    const cmd = windowsVersionCheckCommand()
+    expect(cmd).not.toContain('\n')
+    expect(cmd.length).toBeLessThan(8191)
+    const decoded = decodePsCommand(cmd)
+    expect(decoded).toContain(WIN_SCRIPT_NAME)
+    expect(decoded).toContain(WIN_VERSION_NAME)
+    expect(decoded).toContain(VERSION_MISSING_SENTINEL)
+    expect(decoded).toContain('terminal-1000')
+    expect(decoded).not.toContain('collect.sh')
+  })
+
+  it('Windows 安装命令：分片无损重组出 COLLECTOR_PS1，逐条 < 8191', () => {
+    const cmds = windowsInstallCommands()
+    expect(cmds.length).toBeGreaterThan(1)
+    let rebuilt = ''
+    cmds.forEach((cmd, i) => {
+      expect(cmd).not.toContain('\n')
+      expect(cmd.length).toBeLessThan(8191)
+      const decoded = decodePsCommand(cmd)
+      const m = /\$d = '([A-Za-z0-9+/=]+)'/.exec(decoded)
+      const chunkB64 = m?.[1]
+      if (chunkB64) {
+        rebuilt += Buffer.from(chunkB64, 'base64').toString('utf8')
+        // 首片截断旧文件（WriteAllText），后续分片追加（AppendAllText）
+        expect(decoded).toContain(i === 0 ? 'WriteAllText' : 'AppendAllText')
+      }
+    })
+    expect(rebuilt).toBe(COLLECTOR_PS1)
+    // 最后一条：写 ps.version + scriptblock 语法校验 + 成功哨兵
+    const last = decodePsCommand(cmds.at(-1) ?? '')
+    expect(last).toContain(WIN_VERSION_NAME)
+    expect(last).toContain(`'${PS_SCRIPT_VERSION}'`)
+    expect(last).toContain(INSTALL_OK_SENTINEL)
+    expect(last).toContain('scriptblock')
+  })
+
+  it('Windows 采集命令：模块白名单 + 进程上限夹取，脚本缺失时 exit 2', () => {
+    const cmd = windowsCollectCommand(['cpu', 'memory', 'rm -rf /'], { processLimit: 12 })
+    expect(cmd.startsWith('powershell.exe')).toBe(true)
+    expect(cmd).not.toContain('\n')
+    expect(cmd.length).toBeLessThan(8191)
+    const decoded = decodePsCommand(cmd)
+    expect(decoded).toContain("-Modules 'cpu,memory'")
+    expect(decoded).toContain('-ProcLimit 12')
+    expect(decoded).toContain(WIN_SCRIPT_NAME)
+    expect(decoded).toContain('exit 2')
+    expect(decoded).not.toContain('rm -rf')
+    // 进程上限夹到 1..200，默认值与 MonitorSettings 一致
+    expect(decodePsCommand(windowsCollectCommand(['cpu'], { processLimit: 0 }))).toContain(
+      '-ProcLimit 1',
+    )
+    expect(decodePsCommand(windowsCollectCommand(['cpu'], { processLimit: 9999 }))).toContain(
+      '-ProcLimit 200',
+    )
+    expect(decodePsCommand(windowsCollectCommand(['cpu']))).toContain(
+      `-ProcLimit ${DEFAULT_PROCESS_LIMIT}`,
+    )
+  })
+
+  it('PS_SCRIPT_VERSION 独立于 POSIX 的 SCRIPT_VERSION（版本文件也不同）', () => {
+    expect(PS_SCRIPT_VERSION).toBe('3')
+    expect(WIN_VERSION_NAME).not.toBe(REMOTE_VERSION_PATH.split('/').at(-1))
+    expect(WIN_DIR_NAME).toBe(REMOTE_DIR.replace('$HOME/', ''))
+  })
+})
+
+describe.skipIf(!hasPwsh)('Windows 脚本真执行（pwsh 可用时）', () => {
+  it('pwsh 下运行退出 0 且输出合法 JSON（Linux 无 CIM → 空对象/警告也不致命）', () => {
+    const r = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-File', psScriptPath], {
+      encoding: 'utf8',
+      timeout: 30_000,
+    })
+    expect(r.status).toBe(0)
+    const parsed = JSON.parse(r.stdout) as Record<string, unknown>
+    expect(typeof parsed).toBe('object')
   })
 })

@@ -24,7 +24,16 @@ import {
   type CollectorTransport,
   type MonitorStatus,
 } from './collector'
-import { HEREDOC_MARKER, SCRIPT_VERSION } from './scripts'
+import {
+  HEREDOC_MARKER,
+  PS_SCRIPT_VERSION,
+  SCRIPT_VERSION,
+  WIN_SCRIPT_NAME,
+  decodePsCommand,
+  detectPlatformCommand,
+  windowsInstallCommands,
+  windowsVersionCheckCommand,
+} from './scripts'
 
 const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
 
@@ -229,13 +238,15 @@ describe('脚本分发（只上传一次）', () => {
     expect(transport.installs).toHaveLength(1)
     // 顺序：读版本 → 安装 → 采集
     const kinds = transport.calls.map((c) =>
-      c.command.includes(VERSION_CHECK_MARKER)
-        ? 'version'
-        : c.command.includes(HEREDOC_MARKER)
-          ? 'install'
-          : 'collect',
+      c.command === detectPlatformCommand()
+        ? 'detect'
+        : c.command.includes(VERSION_CHECK_MARKER)
+          ? 'version'
+          : c.command.includes(HEREDOC_MARKER)
+            ? 'install'
+            : 'collect',
     )
-    expect(kinds).toEqual(['version', 'install', 'collect'])
+    expect(kinds).toEqual(['detect', 'version', 'install', 'collect'])
 
     await clock.advance(9_000)
     expect(transport.installs).toHaveLength(1)
@@ -537,6 +548,10 @@ class PerModuleTransport implements CollectorTransport {
   versionChecks = 0
 
   async exec(_sessionId: string, command: string): Promise<ExecResult> {
+    if (command.startsWith('powershell.exe')) {
+      // 平台探测（EncodedCommand）命令：回答非 Windows → 走 POSIX 路径，不计入 collects
+      return { stdout: 'Linux\n', stderr: '', code: 0 }
+    }
     if (command.includes('VERSION')) {
       this.versionChecks += 1
       return { stdout: `${SCRIPT_VERSION}\n`, stderr: '', code: 0 }
@@ -620,7 +635,11 @@ describe('代理通道优先', () => {
   it('代理可用时不跑任何采集脚本，快照标记 source=agent', async () => {
     const clock = new ManualClock()
     const transport: CollectorTransport = {
-      exec: async () => {
+      exec: async (_sessionId, command) => {
+        // 平台探测是采集前的唯一一次 exec；POSIX 探明后其余命令必须走代理
+        if (command === detectPlatformCommand()) {
+          return { stdout: 'Linux\n', stderr: '', code: 0 }
+        }
         throw new Error('代理可用时不应该 exec 采集脚本')
       },
       agentSample: async () => ({ json: AGENT_JSON, version: '2' }),
@@ -648,5 +667,197 @@ describe('代理通道优先', () => {
     expect(snap?.cpu?.usage).toBe(7)
     expect(snap?.source).toBe('script')
     expect(transport.collects.length).toBe(1)
+  })
+})
+
+/* ── Windows 平台（PowerShell 采集）──────────────────────────────────────── */
+
+const WIN_COLLECT_STDOUT = JSON.stringify({
+  system: { hostname: 'win-host', distro: 'Microsoft Windows 11 Pro', kernel: '10.0.22631' },
+  cpu: {
+    usage: 12,
+    cores: [{ index: 0, usage: 12 }],
+    model: 'Fake CPU',
+    logicalCount: 4,
+    physicalCount: 2,
+  },
+  memory: { totalBytes: 8000, usedBytes: 4000, freeBytes: 4000 },
+})
+
+/** Windows 假通道：按命令形态回答探测/版本/安装/采集 */
+class WinFakeTransport implements CollectorTransport {
+  readonly calls: { sessionId: string; command: string; timeoutMs?: number }[] = []
+  winRemoteVersion: string | null = PS_SCRIPT_VERSION
+  installFails = false
+  collectFails = false
+  stdout = WIN_COLLECT_STDOUT
+  agentSampleCalls = 0
+  private agentJson: string | null = null
+
+  withAgent(json: string): this {
+    this.agentJson = json
+    return this
+  }
+
+  async agentSample(): Promise<{ json: string; version: string } | null> {
+    this.agentSampleCalls += 1
+    return this.agentJson ? { json: this.agentJson, version: '9' } : null
+  }
+
+  get detectCalls(): number {
+    return this.calls.filter((c) => c.command === detectPlatformCommand()).length
+  }
+
+  get versionChecks(): number {
+    return this.calls.filter((c) => c.command === windowsVersionCheckCommand()).length
+  }
+
+  get installs(): string[] {
+    const cmds = windowsInstallCommands()
+    return this.calls.filter((c) => cmds.includes(c.command)).map((c) => c.command)
+  }
+
+  get collects(): string[] {
+    const cmds = windowsInstallCommands()
+    return this.calls
+      .filter(
+        (c) =>
+          c.command !== detectPlatformCommand() &&
+          c.command !== windowsVersionCheckCommand() &&
+          !cmds.includes(c.command) &&
+          decodePsCommand(c.command).includes(WIN_SCRIPT_NAME),
+      )
+      .map((c) => c.command)
+  }
+
+  async exec(sessionId: string, command: string, timeoutMs?: number): Promise<ExecResult> {
+    this.calls.push({ sessionId, command, timeoutMs })
+    if (command === detectPlatformCommand()) {
+      return { stdout: '__T1000_WIN__\n', stderr: '', code: 0 }
+    }
+    if (command === windowsVersionCheckCommand()) {
+      return {
+        stdout:
+          this.winRemoteVersion === null ? '__T1000_MISSING__\n' : `${this.winRemoteVersion}\n`,
+        stderr: '',
+        code: 0,
+      }
+    }
+    const cmds = windowsInstallCommands()
+    const idx = cmds.indexOf(command)
+    if (idx >= 0) {
+      if (this.installFails && idx === 1) {
+        return { stdout: '', stderr: 'chunk write failed', code: 1 }
+      }
+      return { stdout: idx === cmds.length - 1 ? '__T1000_OK__\n' : '', stderr: '', code: 0 }
+    }
+    if (this.collectFails) {
+      return { stdout: '', stderr: 'parser error: oh no', code: 1 }
+    }
+    return { stdout: this.stdout, stderr: '', code: 0 }
+  }
+}
+
+describe('Windows 平台（PowerShell 采集）', () => {
+  function setupWin(): {
+    clock: ManualClock
+    transport: WinFakeTransport
+    rec: Recorded
+    collector: MonitorCollector
+  } {
+    const clock = new ManualClock()
+    const transport = new WinFakeTransport()
+    const rec = recorder()
+    const collector = new MonitorCollector(transport, rec.events, clock)
+    return { clock, transport, rec, collector }
+  }
+
+  it('探测到 Windows：不调用 agentSample，版本检查/采集都走 PowerShell 命令', async () => {
+    const { transport, collector } = setupWin()
+    transport.withAgent('{"cpu":{"usage":1,"cores":[]}}')
+
+    const snap = await collector.start('w1')
+    expect(snap?.source).toBe('script')
+    expect(snap?.system?.hostname).toBe('win-host')
+    expect(transport.agentSampleCalls).toBe(0)
+    // 顺序：探测 → 版本检查 → 采集（版本一致，不安装）
+    expect(transport.calls.map((c) => c.command)).toEqual([
+      detectPlatformCommand(),
+      windowsVersionCheckCommand(),
+      expect.any(String),
+    ])
+    // 没有任何 POSIX 命令泄漏
+    for (const c of transport.calls) {
+      expect(c.command).not.toContain('collect.sh')
+      expect(c.command).not.toContain(HEREDOC_MARKER)
+    }
+    // 采集命令带全部模块与默认进程上限
+    const collect = decodePsCommand(transport.calls[2]?.command ?? '')
+    expect(collect).toContain("-Modules 'system,cpu,memory,network,disk,process,gpu'")
+    expect(collect).toContain('-ProcLimit 8')
+  })
+
+  it('Windows 平台缓存：第二次采集不再探测平台、不再读版本', async () => {
+    const { clock, transport, collector } = setupWin()
+    await collector.start('w1')
+    expect(transport.detectCalls).toBe(1)
+    expect(transport.versionChecks).toBe(1)
+
+    await clock.advance(MONITOR_TIER_INTERVALS.fast)
+    expect(transport.detectCalls).toBe(1)
+    expect(transport.versionChecks).toBe(1)
+    expect(transport.installs).toHaveLength(0)
+    expect(transport.collects.length).toBe(2)
+    expect(collector.getPlatform('w1')).toBe('windows')
+  })
+
+  it('ps.version 缺失/版本不一致：分片安装一次，之后不再重复', async () => {
+    const { clock, transport, collector } = setupWin()
+    transport.winRemoteVersion = '0'
+    await collector.start('w1')
+
+    const expected = windowsInstallCommands().length
+    expect(transport.installs).toHaveLength(expected)
+    expect(transport.collects).toHaveLength(1)
+
+    await clock.advance(MONITOR_TIER_INTERVALS.fast)
+    expect(transport.installs).toHaveLength(expected)
+    expect(transport.detectCalls).toBe(1)
+  })
+
+  it('安装分片失败：错误可读（含分片序号与 stderr）并计入失败', async () => {
+    const { transport, rec, collector } = setupWin()
+    transport.winRemoteVersion = '0'
+    transport.installFails = true
+
+    const snap = await collector.start('w1')
+    expect(snap).toBeNull()
+    expect(rec.errors[0]?.message).toContain('安装失败')
+    expect(rec.errors[0]?.message).toContain('2/')
+    expect(rec.errors[0]?.message).toContain('chunk write failed')
+  })
+
+  it('采集命令失败（退出码 > 0）：错误可读、计入失败并触发自动暂停', async () => {
+    const { transport, rec, collector } = setupWin()
+    transport.collectFails = true
+
+    await collector.start('w1', { failurePauseThreshold: 1 })
+    expect(collector.getStatus('w1')).toBe('paused')
+    expect(rec.errors[0]?.message).toContain('PowerShell 采集失败')
+    expect(rec.errors[0]?.message).toContain('parser error: oh no')
+    expect(collector.getPlatform('w1')).toBe('windows')
+  })
+
+  it('探测输出不含哨兵时仍走 POSIX 路径（与原有行为一致）', async () => {
+    const clock = new ManualClock()
+    const transport = new FakeTransport()
+    const rec = recorder()
+    const collector = new MonitorCollector(transport, rec.events, clock)
+    await collector.start('p1')
+    // FakeTransport 对探测命令回退到普通 JSON 输出（不含哨兵）→ POSIX
+    expect(collector.getPlatform('p1')).toBe('posix')
+    expect(transport.calls[0]?.command).toBe(detectPlatformCommand())
+    expect(transport.collects).toHaveLength(1)
+    expect(rec.snapshots[0]?.snapshot.cpu?.usage).toBe(5)
   })
 })

@@ -12,6 +12,8 @@
  * - **订阅合并**：同一会话并发要快照时复用同一个 in-flight promise，不重复采集。
  * - **连续失败自动暂停**：默认 3 次（可配），暂停后清掉定时器，发 MONITOR_STATUS。
  * - 定时器节拍取「已启用卡片里最快的档」，只有 slow 卡片时就不会 3s 一次空转。
+ * - **平台自适应**：首次采集前探测一次远端平台并按会话缓存；Windows 会话跳过
+ *   Go 代理（仅 Linux），版本检查/安装/采集全部走 PowerShell 命令，POSIX 不变。
  */
 
 import {
@@ -27,13 +29,19 @@ import { parseCollectorOutput } from './parser'
 import {
   DEFAULT_FAILURE_PAUSE_THRESHOLD,
   DEFAULT_PROCESS_LIMIT,
+  DETECT_WINDOWS_SENTINEL,
   INSTALL_OK_SENTINEL,
+  PS_SCRIPT_VERSION,
   collectCommand,
+  detectPlatformCommand,
   installCommand,
   modulesForCards,
   needsInstall,
   parseRemoteVersion,
   versionCheckCommand,
+  windowsCollectCommand,
+  windowsInstallCommands,
+  windowsVersionCheckCommand,
   type MonitorModule,
 } from './scripts'
 
@@ -48,8 +56,13 @@ export const MIN_TICK_MS = 250
 export const INSTALL_TIMEOUT_MS = 10_000
 /** 单次采集的超时（脚本内部 cpu 冷启动最多 sleep 0.2s） */
 export const COLLECT_TIMEOUT_MS = 8_000
+/** Windows 单次采集的超时（PowerShell 冷启动 + WMI/CIM 查询比 POSIX 脚本慢） */
+export const WIN_COLLECT_TIMEOUT_MS = 15_000
 
 export type MonitorStatus = 'starting' | 'running' | 'paused' | 'stopped'
+
+/** 会话平台：unknown=尚未探测；探测结果按会话缓存，决定走 POSIX 还是 Windows 命令集 */
+export type SessionPlatform = 'unknown' | 'windows' | 'posix'
 
 /** 采集通道：只依赖「在某个会话上跑一条命令」这一件事，便于单测注入 */
 export interface CollectorTransport {
@@ -133,6 +146,8 @@ interface SessionState {
   failures: number
   /** 远端脚本已确认是最新版本 */
   installed: boolean
+  /** 平台探测结果（首次采集时确定并缓存；forget 后重新探测） */
+  platform: SessionPlatform
   /** 各档上次真正跑到的时刻 */
   lastRun: Record<MonitorTier, number>
   lastSnapshot: MonitorSnapshot | null
@@ -177,6 +192,11 @@ export class MonitorCollector {
   /** 最近一次快照（不触发采集） */
   peek(sessionId: string): MonitorSnapshot | null {
     return this.sessions.get(sessionId)?.lastSnapshot ?? null
+  }
+
+  /** 会话平台（探测结果缓存）；未探测过返回 'unknown' */
+  getPlatform(sessionId: string): SessionPlatform {
+    return this.sessions.get(sessionId)?.platform ?? 'unknown'
   }
 
   // ── 配置 ────────────────────────────────────────────────────────────────
@@ -311,6 +331,7 @@ export class MonitorCollector {
         inFlight: null,
         failures: 0,
         installed: false,
+        platform: 'unknown',
         lastRun: { fast: 0, medium: 0, slow: 0 },
         lastSnapshot: null,
         lastSnapshotAt: 0,
@@ -482,7 +503,11 @@ export class MonitorCollector {
     modules: readonly string[],
     startedAt: number,
   ): Promise<{ stdout: string; stderr?: string; source: 'agent' | 'script'; agentVersion?: string }> {
-    if (this.transport.agentSample) {
+    // 首次采集先探测平台（结果按会话缓存）：Windows 跳过代理并走 PowerShell 命令集
+    const platform = await this.resolvePlatform(st)
+
+    // Go 代理只支持 Linux（读 /proc）：Windows 会话不碰 agentSample
+    if (platform === 'posix' && this.transport.agentSample) {
       const sampled = await this.transport
         .agentSample(st.sessionId, modules, { processLimit: st.settings.processLimit })
         .catch(() => null)
@@ -496,6 +521,24 @@ export class MonitorCollector {
         }
       }
       st.source = 'script'
+    }
+
+    if (platform === 'windows') {
+      await this.ensureWindowsInstalled(st)
+      const result = await this.transport.exec(
+        st.sessionId,
+        windowsCollectCommand(modules, { processLimit: st.settings.processLimit }),
+        WIN_COLLECT_TIMEOUT_MS,
+      )
+      // 包装命令明确失败（脚本缺失 exit 2 / 执行策略拒绝 / 解释器异常）：
+      // 显式抛错走失败计数/自动暂停。详情优先 stdout（包装命令的报错走 stdout，
+      // PowerShell 的 stderr 在重定向下是 CLIXML 二进制）。
+      if (result.code > 0) {
+        const detail = firstLine(result.stdout ?? '') ?? firstLine(result.stderr ?? '') ?? '无输出'
+        throw new Error(`PowerShell 采集失败（退出码 ${result.code}）：${detail}`)
+      }
+      this.lastSampleMs = this.clock.now() - startedAt
+      return { stdout: result.stdout, stderr: result.stderr, source: 'script' }
     }
 
     await this.ensureInstalled(st)
@@ -566,6 +609,50 @@ export class MonitorCollector {
     const install = await this.transport.exec(st.sessionId, installCommand(), INSTALL_TIMEOUT_MS)
     if (!install.stdout.includes(INSTALL_OK_SENTINEL)) {
       throw new Error(`采集脚本安装失败（退出码 ${install.code}）`)
+    }
+    st.installed = true
+  }
+
+  /**
+   * 平台探测（每会话一次）：Windows 上 powershell.exe 输出哨兵；
+   * Linux 上 powershell.exe 不存在（Linux 的 PowerShell 叫 pwsh），命令失败、
+   * stdout 不含哨兵 → posix。探测结果缓存在会话状态里，之后不再花这次往返。
+   */
+  private async resolvePlatform(st: SessionState): Promise<SessionPlatform> {
+    if (st.platform !== 'unknown') return st.platform
+    const res = await this.transport.exec(st.sessionId, detectPlatformCommand(), INSTALL_TIMEOUT_MS)
+    st.platform = res.stdout.includes(DETECT_WINDOWS_SENTINEL) ? 'windows' : 'posix'
+    return st.platform
+  }
+
+  /**
+   * Windows 脚本分发：与 POSIX 同一套「版本比对 → 缺失才装」协议，
+   * 只是版本文件换成 ps.version、安装命令换成 base64 分片（逐条执行、逐条校验）。
+   */
+  private async ensureWindowsInstalled(st: SessionState): Promise<void> {
+    if (st.installed) return
+
+    const check = await this.transport.exec(
+      st.sessionId,
+      windowsVersionCheckCommand(),
+      INSTALL_TIMEOUT_MS,
+    )
+    if (!needsInstall(parseRemoteVersion(check.stdout), PS_SCRIPT_VERSION)) {
+      st.installed = true
+      return
+    }
+
+    const commands = windowsInstallCommands()
+    for (const [i, command] of commands.entries()) {
+      const isLast = i === commands.length - 1
+      const res = await this.transport.exec(st.sessionId, command, INSTALL_TIMEOUT_MS)
+      // 分片失败立刻中止：ps.version 是最后一条才写，残局会在下次自愈（从头重装）
+      if (res.code !== 0 || (isLast && !res.stdout.includes(INSTALL_OK_SENTINEL))) {
+        const detail = firstLine(res.stderr ?? '')
+        throw new Error(
+          `采集脚本安装失败（Windows 分片 ${i + 1}/${commands.length}，退出码 ${res.code}${detail ? `：${detail}` : ''}）`,
+        )
+      }
     }
     st.installed = true
   }

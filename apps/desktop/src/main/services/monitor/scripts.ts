@@ -15,6 +15,8 @@
  *
  * 脚本本体在 `COLLECTOR_SCRIPT`，已同步单独在 dash / busybox ash 下做过
  * `sh -n` 语法校验与真实 `/proc` 实跑校验（见 scripts.test.ts）。
+ * Windows 服务器走同一套「版本比对 → 按需安装 → 按模块采集」协议的 PowerShell
+ * 实现（COLLECTOR_PS1 + detectPlatformCommand / windows* 命令），见下方 Windows 段。
  */
 
 import type { MonitorCardConfig, MonitorCardKind } from '@t1000/shared'
@@ -37,6 +39,45 @@ export const HEREDOC_MARKER = 'T1000_COLLECTOR_EOF'
 export const VERSION_MISSING_SENTINEL = '__T1000_MISSING__'
 /** 安装命令成功时的哨兵输出 */
 export const INSTALL_OK_SENTINEL = '__T1000_OK__'
+
+/**
+ * Windows PowerShell 采集脚本版本。**改动 COLLECTOR_PS1 时必须同时递增**。
+ * 与 POSIX 的 SCRIPT_VERSION 相互独立：版本落在远端 `.t1000-monitor/ps.version`，
+ * 不与 Linux 的 `VERSION` 文件共用（同一台 Windows 服务器上两套文件互不覆盖）。
+ * 1：初版（实机验证发现 [ordered] 不能作函数参数类型，PS 5.1 解析直接失败）。
+ * 2：To-Obj 参数改为无类型（[ordered] 类型标注是 PS 5.1 的解析错误）。
+ * 3：网络模块累计字节改用 Win32_PerfRawData_Tcpip_NetworkInterface（raw BULK_COUNT
+ *    计数器 = 开机以来累计字节），按实例名与 formatted 类精确 join；实测部分系统
+ *    （Win11 SSH 环境）Get-NetAdapterStatistics / MSFT_NetAdapterStatistics 全部不可用。
+ */
+export const PS_SCRIPT_VERSION = '3'
+
+/** Windows 远端落地目录/文件名（实际路径由 $env:USERPROFILE + Join-Path 拼出，天然容忍用户名里的空格） */
+export const WIN_DIR_NAME = '.t1000-monitor'
+export const WIN_SCRIPT_NAME = 'collect.ps1'
+export const WIN_VERSION_NAME = 'ps.version'
+
+/** 平台探测命中 Windows 时的哨兵输出（collector 以「stdout 包含哨兵」判 Windows） */
+export const DETECT_WINDOWS_SENTINEL = '__T1000_WIN__'
+
+/**
+ * 安装命令的脚本分片大小（COLLECTOR_PS1 每片字符数）。
+ *
+ * Windows 单条命令行长度上限：cmd.exe 默认 shell 是 8191 字符（CreateProcess 总限 32767）。
+ * 一条分片命令 = `powershell.exe ... -EncodedCommand <b64>`，b64 是「分片写入命令」的
+ * UTF-16LE 再编码，长度约为命令文本的 2.67 倍；按 1600 字符分片时每条命令约 6.5k 字符，
+ * 低于 cmd.exe 的 8191 上限并留有余量（测试里有逐条 < 8191 的断言）。
+ */
+export const WIN_INSTALL_CHUNK_CHARS = 1600
+
+/**
+ * 随包分发的 Windows PowerShell 采集脚本（`collectorPs1Lines().join('\n')`）。
+ * 目标是 Windows 10 / Server 2016+ 自带的 Windows PowerShell 5.1+，零外部依赖
+ * （全部走 Get-CimInstance / WMI 性能计数器）。
+ * **必须是纯 ASCII**：Windows PowerShell 5.1 把无 BOM 的 .ps1 按 ANSI 编码读，
+ * 非 ASCII 字符在中文区域设置下会变乱码甚至语法错误（安装分片按 UTF-8 无 BOM 写入）。
+ */
+export const COLLECTOR_PS1 = collectorPs1Lines().join('\n')
 
 /** 处理进程列表条数上限的默认值（与 MonitorSettings.processLimit 默认一致） */
 export const DEFAULT_PROCESS_LIMIT = 8
@@ -141,9 +182,12 @@ export function parseRemoteVersion(stdout: string): string | null {
   return line
 }
 
-/** 版本一致才跳过上传；读不到版本（null）一律视为需要安装 */
-export function needsInstall(remoteVersion: string | null): boolean {
-  return remoteVersion !== SCRIPT_VERSION
+/**
+ * 版本一致才跳过上传；读不到版本（null）一律视为需要安装。
+ * current 缺省是 POSIX 的 SCRIPT_VERSION；Windows 路径必须显式传 PS_SCRIPT_VERSION。
+ */
+export function needsInstall(remoteVersion: string | null, current: string = SCRIPT_VERSION): boolean {
+  return remoteVersion !== current
 }
 
 /** 脚本正文里 TEMPLATE VERSION= 的声明值（用于断言与 SCRIPT_VERSION 同步） */
@@ -155,6 +199,126 @@ export function scriptDeclaredVersion(): string | null {
 function clampInt(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min
   return Math.min(max, Math.max(min, Math.trunc(value)))
+}
+
+// ── Windows PowerShell 采集（平台探测 / 安装 / 版本 / 采集）─────────────────
+//
+// Windows OpenSSH 的默认 shell 可能是 cmd.exe，也可能是 powershell.exe，两边对
+// 引号/变量展开的规则完全不同。所有 Windows 命令因此统一走
+// `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <b64>`：
+// b64 是 UTF-16LE 编码的命令文本，只含 base64 字符、没有任何 shell 元字符，
+// 两种默认 shell 下行为一致（-EncodedCommand 在 Windows PowerShell 5.1 即可用）。
+
+/** 把 PowerShell 命令文本编码成一条可执行命令行（cmd.exe / PowerShell 默认 shell 均兼容） */
+export function encodePsCommand(ps: string): string {
+  return `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${Buffer.from(
+    ps,
+    'utf16le',
+  ).toString('base64')}`
+}
+
+/** 诊断/测试辅助：从 encodePsCommand 生成的命令行里还原 PowerShell 命令文本 */
+export function decodePsCommand(command: string): string {
+  const marker = '-EncodedCommand '
+  const idx = command.indexOf(marker)
+  const b64 = idx >= 0 ? command.slice(idx + marker.length).trim() : ''
+  return Buffer.from(b64, 'base64').toString('utf16le')
+}
+
+function winScriptPath(): string {
+  return `Join-Path $env:USERPROFILE '${WIN_DIR_NAME}\\${WIN_SCRIPT_NAME}'`
+}
+
+/**
+ * 平台探测命令：Windows 上输出 DETECT_WINDOWS_SENTINEL；Linux 上 powershell.exe
+ * 不存在（Linux 的 PowerShell 叫 pwsh），命令失败 → stdout 不含哨兵 → 判为 posix。
+ * 每会话只探测一次（collector 缓存结果）。
+ */
+export function detectPlatformCommand(): string {
+  return encodePsCommand(`Write-Output '${DETECT_WINDOWS_SENTINEL}'`)
+}
+
+/**
+ * Windows 版本探测：collect.ps1 与 ps.version 都在、且脚本首行带 terminal-1000 标记
+ * 时输出版本号；否则输出缺失哨兵（与 POSIX 共用 parseRemoteVersion/needsInstall）。
+ * 首行标记是为了在「脚本被截断/损坏但版本文件还在」的残局下仍能触发重装。
+ */
+export function windowsVersionCheckCommand(): string {
+  return encodePsCommand(
+    [
+      `$dir = Join-Path $env:USERPROFILE '${WIN_DIR_NAME}'`,
+      `$sp = Join-Path $dir '${WIN_SCRIPT_NAME}'`,
+      `$vp = Join-Path $dir '${WIN_VERSION_NAME}'`,
+      `if ((Test-Path -LiteralPath $sp) -and (Test-Path -LiteralPath $vp) -and ((Get-Content -LiteralPath $sp -TotalCount 1) -like '*terminal-1000*')) {`,
+      `  $v = Get-Content -LiteralPath $vp -Raw`,
+      `  if ($v) { Write-Output $v.Trim() } else { Write-Output '${VERSION_MISSING_SENTINEL}' }`,
+      `} else { Write-Output '${VERSION_MISSING_SENTINEL}' }`,
+    ].join('; '),
+  )
+}
+
+/**
+ * Windows 安装/更新命令：COLLECTOR_PS1 按 WIN_INSTALL_CHUNK_CHARS 分片，逐片
+ * base64(UTF-8) 传输，PowerShell 侧解码后首片 WriteAllText（截断旧文件）、
+ * 后续 AppendAllText 追加落地；最后一条写 ps.version 并用 [scriptblock]::Create
+ * 做一次语法校验，全部成功才输出 INSTALL_OK_SENTINEL。
+ *
+ * 安全性：
+ * - base64 只含 [A-Za-z0-9+/=]，不会被 cmd.exe/PowerShell 二次解析；
+ * - 任何一片失败 → ps.version 不会写下一次安装永远从头开始（首片截断），无半截脚本生效；
+ * - 每条命令 < 8191 字符（见 WIN_INSTALL_CHUNK_CHARS 注释），不超 cmd.exe 命令行上限。
+ */
+export function windowsInstallCommands(): string[] {
+  const chunks: string[] = []
+  for (let i = 0; i < COLLECTOR_PS1.length; i += WIN_INSTALL_CHUNK_CHARS) {
+    chunks.push(COLLECTOR_PS1.slice(i, i + WIN_INSTALL_CHUNK_CHARS))
+  }
+  const cmds = chunks.map((chunk, i) => {
+    const io = i === 0 ? 'WriteAllText' : 'AppendAllText'
+    const b64 = Buffer.from(chunk, 'utf8').toString('base64')
+    return encodePsCommand(
+      [
+        `$dir = Join-Path $env:USERPROFILE '${WIN_DIR_NAME}'`,
+        `New-Item -ItemType Directory -Force -Path $dir | Out-Null`,
+        `$p = Join-Path $dir '${WIN_SCRIPT_NAME}'`,
+        `$d = '${b64}'`,
+        `[IO.File]::${io}($p, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($d)), (New-Object System.Text.UTF8Encoding($false)))`,
+      ].join('; '),
+    )
+  })
+  cmds.push(
+    encodePsCommand(
+      [
+        `$dir = Join-Path $env:USERPROFILE '${WIN_DIR_NAME}'`,
+        `New-Item -ItemType Directory -Force -Path $dir | Out-Null`,
+        `[IO.File]::WriteAllText((Join-Path $dir '${WIN_VERSION_NAME}'), '${PS_SCRIPT_VERSION}', (New-Object System.Text.UTF8Encoding($false)))`,
+        `$null = [scriptblock]::Create([IO.File]::ReadAllText((Join-Path $dir '${WIN_SCRIPT_NAME}')))`,
+        `Write-Output '${INSTALL_OK_SENTINEL}'`,
+      ].join('; '),
+    ),
+  )
+  return cmds
+}
+
+/**
+ * Windows 采集命令：调用已安装的 collect.ps1，把 JSON 打到 stdout。
+ * 脚本缺失时明确 exit 2（collector 据此走失败计数/自动暂停）；正常完成时脚本自身 exit 0。
+ * 模块名来自固定枚举（未知模块静默丢弃，与 collectCommand 一致）；全部无效时用
+ * 'none' 占位 —— 脚本只认已知模块名，会输出空对象而不是回退成全模块。
+ */
+export function windowsCollectCommand(
+  modules: readonly string[],
+  options: { processLimit?: number } = {},
+): string {
+  const limit = clampInt(options.processLimit ?? DEFAULT_PROCESS_LIMIT, 1, 200)
+  const list = modules.filter((m): m is MonitorModule =>
+    (MONITOR_MODULES as readonly string[]).includes(m),
+  )
+  const arg = list.length > 0 ? list.join(',') : 'none'
+  return encodePsCommand(
+    // 报错走 stdout（Write-Error 在 stderr 重定向下是 CLIXML 二进制，不可读）
+    `$s = ${winScriptPath()}; if (-not (Test-Path -LiteralPath $s)) { Write-Output ('collector script missing: ' + $s); exit 2 }; & $s -Modules '${arg}' -ProcLimit ${limit}`,
+  )
 }
 
 // ── 脚本正文（逐行字面量；函数声明会提升，供上方常量初始化调用）──────────
@@ -697,5 +861,304 @@ function collectorScriptLines(): string[] {
     "  emit \"$m\" \"$v\"",
     "done",
     "printf '}\\n'",
+  ]
+}
+
+// 逐行字面量（与 POSIX 脚本同一套路）。行内必须保持纯 ASCII；
+// TS 里的反斜杠转义只出现在这些行：注释路径 \\、正则 \\d、注册表路径 \\\\。
+function collectorPs1Lines(): string[] {
+  return [
+    "# terminal-1000 remote metrics collector (Windows PowerShell 5.1+)",
+    "# Installed at %USERPROFILE%\\.t1000-monitor\\collect.ps1; version tracked in ps.version.",
+    "# usage:  powershell -NoProfile -ExecutionPolicy Bypass -File collect.ps1 [-Modules a,b] [-ProcLimit N]",
+    "# env:    T1000_MODULES / T1000_PROC_LIMIT are honored when the matching parameter is omitted.",
+    "# out:    exactly one JSON object on stdout; per-module failures become warnings, never fatal.",
+    "# NOTE:   keep this file pure ASCII - Windows PowerShell 5.1 reads BOM-less .ps1 as ANSI.",
+    "",
+    "param(",
+    "    [string]$Modules = '',",
+    "    [int]$ProcLimit = 0",
+    ")",
+    "",
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    "$ProgressPreference = 'SilentlyContinue'",
+    "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }",
+    "",
+    "$warnings = New-Object System.Collections.Generic.List[string]",
+    "",
+    "# -- module set & process limit ------------------------------------------------",
+    "$allModules = @('system','cpu','memory','network','disk','process','gpu')",
+    "$modStr = $Modules",
+    "if ([string]::IsNullOrWhiteSpace($modStr)) { $modStr = $env:T1000_MODULES }",
+    "if ([string]::IsNullOrWhiteSpace($modStr)) { $modStr = ($allModules -join ',') }",
+    "$want = @{}",
+    "foreach ($m in $modStr.Replace(';', ',').Replace(' ', ',').Split(',')) {",
+    "    $mm = $m.Trim().ToLowerInvariant()",
+    "    if ($allModules -contains $mm) { $want[$mm] = $true }",
+    "}",
+    "",
+    "$limit = 8",
+    "if ($ProcLimit -gt 0) { $limit = $ProcLimit }",
+    "elseif ($env:T1000_PROC_LIMIT -match '^\\d+$') { $limit = [int]$env:T1000_PROC_LIMIT }",
+    "if ($limit -lt 1) { $limit = 1 }",
+    "if ($limit -gt 200) { $limit = 200 }",
+    "",
+    "function Add-Warn([string]$msg) { $warnings.Add($msg) }",
+    // 注意：[ordered] 只能标注哈希字面量，作为参数类型是 PS 5.1 的解析错误
+    "function To-Obj($h) { New-Object psobject -Property $h }",
+    "",
+    "$out = [ordered]@{}",
+    "",
+    "# -- system --------------------------------------------------------------------",
+    "if ($want.ContainsKey('system')) {",
+    "    try {",
+    "        $os = Get-CimInstance Win32_OperatingSystem",
+    "        if ($os) {",
+    "            $cs = Get-CimInstance Win32_ComputerSystem",
+    "            $s = [ordered]@{}",
+    "            $h = $env:COMPUTERNAME",
+    "            if (-not $h) { $h = $cs.Name }",
+    "            if ($h) { $s.hostname = $h }",
+    "            if ($os.Caption) { $s.distro = [string]$os.Caption }",
+    "            $rel = ''",
+    "            try {",
+    "                $cv = Get-ItemProperty \"HKLM:\\\\SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\"",
+    "                $rel = $cv.DisplayVersion",
+    "                if (-not $rel) { $rel = $cv.ReleaseId }",
+    "            } catch { }",
+    "            if (-not $rel) { $rel = $os.Version }",
+    "            if ($rel) { $s.release = [string]$rel }",
+    "            if ($os.Version) { $s.kernel = [string]$os.Version }",
+    "            $arch = [string]$os.OSArchitecture",
+    "            if ($arch -like '*64*') { $arch = 'x86_64' } elseif ($arch -like '*32*') { $arch = 'x86' }",
+    "            if ($arch) { $s.arch = $arch }",
+    "            try { $s.timezone = [TimeZoneInfo]::Local.Id } catch { }",
+    "            try {",
+    "                $up = [int]((Get-Date) - $os.LastBootUpTime).TotalSeconds",
+    "                if ($up -lt 0) { $up = 0 }",
+    "                $s.uptimeSeconds = $up",
+    "            } catch { }",
+    "            try {",
+    "                $ids = @(Get-CimInstance -Query \"SELECT LogonId FROM Win32_LogonSession WHERE LogonType = 2 OR LogonType = 10\" | Select-Object -ExpandProperty LogonId -Unique)",
+    "                if ($ids.Count -gt 0) { $s.users = $ids.Count }",
+    "            } catch { }",
+    "            $out.system = To-Obj $s",
+    "        }",
+    "    } catch { Add-Warn ('system module failed: ' + $_.Exception.Message) }",
+    "}",
+    "",
+    "# -- cpu -----------------------------------------------------------------------",
+    "if ($want.ContainsKey('cpu')) {",
+    "    try {",
+    "        $cpus = @(Get-CimInstance Win32_Processor)",
+    "        $perf = @(Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor)",
+    "        if ($cpus.Count -gt 0 -or $perf.Count -gt 0) {",
+    "            $c = [ordered]@{}",
+    "            $c.usage = [double]0",
+    "            $cores = New-Object System.Collections.Generic.List[object]",
+    "            foreach ($p in $perf) {",
+    "                if ($p.Name -eq '_Total') {",
+    "                    $c.usage = [double]$p.PercentProcessorTime",
+    "                    continue",
+    "                }",
+    "                $idx = $cores.Count",
+    "                $parsed = 0",
+    "                if ([int]::TryParse([string]$p.Name, [ref]$parsed)) { $idx = $parsed }",
+    "                $cores.Add((To-Obj ([ordered]@{ index = $idx; usage = [double]$p.PercentProcessorTime })))",
+    "            }",
+    "            $coresArr = @($cores.ToArray() | Sort-Object -Property index)",
+    "            if ($coresArr.Count -gt 0) { $c.cores = $coresArr }",
+    "            elseif ($cpus.Count -gt 0 -and [double]$cpus[0].LoadPercentage -gt 0) {",
+    "                $c.usage = [double]$cpus[0].LoadPercentage",
+    "            }",
+    "            if ($cpus.Count -gt 0) {",
+    "                foreach ($cp in $cpus) {",
+    "                    if ($cp.Name) { $c.model = ([string]$cp.Name).Trim(); break }",
+    "                }",
+    "                $logical = ($cpus | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum",
+    "                $physical = ($cpus | Measure-Object -Property NumberOfCores -Sum).Sum",
+    "                if ($logical -gt 0) { $c.logicalCount = [int]$logical }",
+    "                if ($physical -gt 0) { $c.physicalCount = [int]$physical }",
+    "            }",
+    "            $out.cpu = To-Obj $c",
+    "        }",
+    "    } catch { Add-Warn ('cpu module failed: ' + $_.Exception.Message) }",
+    "}",
+    "",
+    "# -- memory (bytes; page file as swap) ------------------------------------------",
+    "if ($want.ContainsKey('memory')) {",
+    "    try {",
+    "        $osm = Get-CimInstance Win32_OperatingSystem",
+    "        if ($osm -and [double]$osm.TotalVisibleMemorySize -gt 0) {",
+    "            $totalKb = [double]$osm.TotalVisibleMemorySize",
+    "            $freeKb = [double]$osm.FreePhysicalMemory",
+    "            $usedKb = $totalKb - $freeKb",
+    "            if ($usedKb -lt 0) { $usedKb = 0 }",
+    "            $mm = [ordered]@{}",
+    "            $mm.totalBytes = [long]($totalKb * 1024)",
+    "            $mm.usedBytes = [long]($usedKb * 1024)",
+    "            $mm.freeBytes = [long]($freeKb * 1024)",
+    "            try {",
+    "                $pf = @(Get-CimInstance Win32_PageFileUsage)",
+    "                $swapTot = ($pf | Measure-Object -Property AllocatedBaseSize -Sum).Sum",
+    "                $swapUsed = ($pf | Measure-Object -Property CurrentUsage -Sum).Sum",
+    "                if ($swapTot -gt 0) {",
+    "                    $mm.swapTotalBytes = [long]($swapTot * 1024 * 1024)",
+    "                    $su = [long]($swapUsed * 1024 * 1024)",
+    "                    if ($su -lt 0) { $su = 0 }",
+    "                    $mm.swapUsedBytes = [Math]::Min($su, $mm.swapTotalBytes)",
+    "                }",
+    "            } catch { }",
+    "            $out.memory = To-Obj $mm",
+    "        }",
+    "    } catch { Add-Warn ('memory module failed: ' + $_.Exception.Message) }",
+    "}",
+    "",
+    "# -- network (cumulative bytes + rates from Tcpip perf classes, exact name join) -",
+    "if ($want.ContainsKey('network')) {",
+    "    try {",
+    "        $exclude = 'Loopback|Teredo|ISATAP'",
+    "        # raw BULK_COUNT counters = cumulative bytes since boot; formatted = rates.",
+    "        # Get-NetAdapterStatistics / MSFT_NetAdapterStatisticsSettingData is missing on",
+    "        # some systems (observed on Win11 over SSH), so it is deliberately not used.",
+    "        $raw = @{}",
+    "        try {",
+    "            foreach ($rn in @(Get-CimInstance Win32_PerfRawData_Tcpip_NetworkInterface)) {",
+    "                if ($rn.Name -and $rn.Name -notmatch $exclude) { $raw[[string]$rn.Name] = $rn }",
+    "            }",
+    "        } catch { }",
+    "        $fmt = @{}",
+    "        foreach ($np in @(Get-CimInstance Win32_PerfFormattedData_Tcpip_NetworkInterface)) {",
+    "            if ($np.Name -and $np.Name -notmatch $exclude) { $fmt[[string]$np.Name] = $np }",
+    "        }",
+    "        $names = @()",
+    "        foreach ($k in $fmt.Keys) { $names += $k }",
+    "        foreach ($k in $raw.Keys) { if (-not $fmt.ContainsKey($k)) { $names += $k } }",
+    "        $ifaces = New-Object System.Collections.Generic.List[object]",
+    "        $rxTot = [long]0; $txTot = [long]0; $rxSpd = [double]0; $txSpd = [double]0",
+    "        foreach ($name in $names) {",
+    "            $rn = $raw[$name]",
+    "            $np = $fmt[$name]",
+    "            $rxB = [long]0; $txB = [long]0",
+    "            if ($rn) {",
+    "                $rxB = [long]$rn.BytesReceivedPersec",
+    "                $txB = [long]$rn.BytesSentPersec",
+    "            }",
+    "            $rxP = [double]0; $txP = [double]0",
+    "            if ($np) {",
+    "                $rxP = [double]$np.BytesReceivedPersec",
+    "                $txP = [double]$np.BytesSentPersec",
+    "            }",
+    "            $ifaces.Add((To-Obj ([ordered]@{ name = $name; rxBytes = $rxB; txBytes = $txB; rxSpeed = $rxP; txSpeed = $txP })))",
+    "            $rxTot += $rxB; $txTot += $txB; $rxSpd += $rxP; $txSpd += $txP",
+    "        }",
+    "        if ($ifaces.Count -gt 0) {",
+    "            $out.network = To-Obj ([ordered]@{ interfaces = @($ifaces.ToArray()); rxTotalBytes = $rxTot; txTotalBytes = $txTot; rxSpeed = $rxSpd; txSpeed = $txSpd })",
+    "        }",
+    "    } catch { Add-Warn ('network module failed: ' + $_.Exception.Message) }",
+    "}",
+    "# -- disk (DriveType=3 partitions + physical disk _Total throughput) -------------",
+    "if ($want.ContainsKey('disk')) {",
+    "    try {",
+    "        $lds = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType = 3')",
+    "        if ($lds.Count -gt 0) {",
+    "            $rd = [double]0; $wr = [double]0",
+    "            try {",
+    "                $pd = @(Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk | Where-Object { $_.Name -eq '_Total' } | Select-Object -First 1)",
+    "                if ($pd.Count -gt 0) {",
+    "                    $rd = [double]$pd[0].DiskReadBytesPersec",
+    "                    $wr = [double]$pd[0].DiskWriteBytesPersec",
+    "                }",
+    "            } catch { }",
+    "            $parts = New-Object System.Collections.Generic.List[object]",
+    "            foreach ($d in $lds) {",
+    "                $tot = [double]$d.Size",
+    "                if ($tot -le 0) { continue }",
+    "                $free = [double]$d.FreeSpace",
+    "                $used = $tot - $free",
+    "                if ($used -lt 0) { $used = 0 }",
+    "                $pct = [Math]::Round($used * 100 / $tot, 1)",
+    "                $parts.Add((To-Obj ([ordered]@{ mount = [string]$d.DeviceID; device = [string]$d.DeviceID; fsType = [string]$d.FileSystem; totalBytes = [long]$tot; usedBytes = [long]$used; availableBytes = [long]$free; usedPercent = $pct })))",
+    "            }",
+    "            if ($parts.Count -gt 0) {",
+    "                $out.disk = To-Obj ([ordered]@{ partitions = @($parts.ToArray()); readSpeed = $rd; writeSpeed = $wr })",
+    "            }",
+    "        }",
+    "    } catch { Add-Warn ('disk module failed: ' + $_.Exception.Message) }",
+    "}",
+    "",
+    "# -- process (top N by CPU; command line from Win32_Process) ---------------------",
+    "if ($want.ContainsKey('process')) {",
+    "    try {",
+    "        $memTot = [double]0",
+    "        try {",
+    "            $osmem = Get-CimInstance Win32_OperatingSystem",
+    "            if ($osmem) { $memTot = [double]$osmem.TotalVisibleMemorySize * 1024 }",
+    "        } catch { }",
+    "        $ppers = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.Name -ne '_Total' -and $_.Name -ne 'Idle' -and $_.IDProcess -gt 0 })",
+    "        if ($ppers.Count -gt 0) {",
+    "            $top = @($ppers | Sort-Object -Property PercentProcessorTime -Descending | Select-Object -First $limit)",
+    "            $cmdMap = @{}",
+    "            try {",
+    "                $pids = @($top | ForEach-Object { [int]$_.IDProcess } | Select-Object -Unique)",
+    "                $filter = ($pids | ForEach-Object { \"ProcessId = $_\" }) -join ' OR '",
+    "                if ($filter) {",
+    "                    foreach ($wp in @(Get-CimInstance Win32_Process -Filter $filter)) { $cmdMap[[int]$wp.ProcessId] = $wp }",
+    "                }",
+    "            } catch { }",
+    "            $plist = New-Object System.Collections.Generic.List[object]",
+    "            foreach ($pp in $top) {",
+    "                $procId = [int]$pp.IDProcess",
+    "                $wsb = [double]0",
+    "                if ($null -ne $pp.WorkingSetPrivate) { $wsb = [double]$pp.WorkingSetPrivate }",
+    "                elseif ($null -ne $pp.WorkingSet) { $wsb = [double]$pp.WorkingSet }",
+    "                $memPct = [double]0",
+    "                if ($memTot -gt 0 -and $wsb -gt 0) {",
+    "                    $memPct = [Math]::Round($wsb * 100 / $memTot, 1)",
+    "                    if ($memPct -gt 100) { $memPct = 100 }",
+    "                }",
+    "                $cmd = ''",
+    "                $wp2 = $cmdMap[$procId]",
+    "                if ($wp2 -and $wp2.CommandLine) { $cmd = [string]$wp2.CommandLine }",
+    "                elseif ($pp.Name) { $cmd = [string]$pp.Name }",
+    "                if ($cmd.Length -gt 160) { $cmd = $cmd.Substring(0, 160) }",
+    "                $plist.Add((To-Obj ([ordered]@{ pid = $procId; cpu = [double]$pp.PercentProcessorTime; memory = $memPct; command = $cmd })))",
+    "            }",
+    "            if ($plist.Count -gt 0) { $out.process = @($plist.ToArray()) }",
+    "        }",
+    "    } catch { Add-Warn ('process module failed: ' + $_.Exception.Message) }",
+    "}",
+    "",
+    "# -- gpu (Win32_VideoController; absent => module omitted) -----------------------",
+    "if ($want.ContainsKey('gpu')) {",
+    "    try {",
+    "        $vs = @(Get-CimInstance Win32_VideoController)",
+    "        if ($vs.Count -gt 0) {",
+    "            $gpus = New-Object System.Collections.Generic.List[object]",
+    "            $gi = 0",
+    "            foreach ($g in $vs) {",
+    "                $gname = [string]$g.Name",
+    "                if (-not $gname) { $gname = 'GPU ' + $gi }",
+    "                $gitem = [ordered]@{ index = $gi; name = $gname }",
+    "                if ($g.AdapterRAM -and [double]$g.AdapterRAM -gt 0) { $gitem.memoryTotalBytes = [long]$g.AdapterRAM }",
+    "                $gpus.Add((To-Obj $gitem))",
+    "                $gi++",
+    "            }",
+    "            if ($gpus.Count -gt 0) { $out.gpu = @($gpus.ToArray()) }",
+    "        }",
+    "    } catch { Add-Warn ('gpu module failed: ' + $_.Exception.Message) }",
+    "}",
+    "",
+    "# -- output (one JSON object; PS 5.1 serializes empty arrays as \"\" so none are emitted) --",
+    "if ($warnings.Count -gt 0) { $out.warnings = @($warnings.ToArray()) }",
+    "",
+    "$obj = To-Obj $out",
+    "try {",
+    "    $json = ConvertTo-Json -InputObject $obj -Compress -Depth 6",
+    "} catch {",
+    "    $json = '{}'",
+    "}",
+    "Write-Output $json",
+    "exit 0",
   ]
 }
