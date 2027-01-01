@@ -450,7 +450,7 @@ describe('VncManager：帧与输入', () => {
     expect(socket.written).toHaveLength(0)
   })
 
-  it('协议级错误（不支持的编码）→ VNC_ERROR + failed', () => {
+ it('协议级错误（不支持的编码）→ VNC_ERROR + failed', () => {
     const { manager, sink, sockets, connection } = setup()
     manager.connect(connection)
     const socket = sockets[0] as FakeSocket
@@ -464,7 +464,39 @@ describe('VncManager：帧与输入', () => {
     socket.emit('data', buf)
 
     expect(sink.errors.at(-1)?.message).toContain('不支持的编码')
-    expect(sink.states.at(-1)?.state).toBe('failed')
+   expect(sink.states.at(-1)?.state).toBe('failed')
+ })
+
+  it('refresh：就绪后立即请求非增量整屏更新', () => {
+    const { manager, sockets, connection } = setup()
+    const { sessionId } = manager.connect(connection)
+    const socket = sockets[0] as FakeSocket
+    driveHandshake(socket)
+    socket.written.length = 0
+
+    expect(manager.refresh(sessionId)).toEqual({ state: 'ready' })
+    const written = socket.allWritten()
+    expect(written.length).toBe(10)
+    expect(written.readUInt8(0)).toBe(3)
+    expect(written.readUInt8(1)).toBe(0)
+    expect(written.readUInt16BE(6)).toBe(640)
+    expect(written.readUInt16BE(8)).toBe(480)
+  })
+
+  it('refresh：握手期间登记挂起，ServerInit 后补发整屏请求', () => {
+    const { manager, sockets, connection } = setup()
+    const { sessionId } = manager.connect(connection)
+    const socket = sockets[0] as FakeSocket
+
+    expect(manager.refresh(sessionId)).toEqual({ state: 'connecting' })
+    driveHandshake(socket)
+    const written = socket.allWritten()
+    const req = Buffer.from([3, 0, 0, 0, 0, 0, 0x02, 0x80, 0x01, 0xe0])
+    let count = 0
+    for (let i = 0; i + req.length <= written.length; i += 1) {
+      if (written.subarray(i, i + req.length).equals(req)) count += 1
+    }
+    expect(count).toBeGreaterThanOrEqual(2)
   })
 
   it('shutdown 关闭全部会话', () => {

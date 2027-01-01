@@ -311,6 +311,7 @@ export function VncViewer({
     if (s.lastAt === 0) {
       s.lastAt = now
       s.lastFrames = s.frames
+      setStats({ frames: s.frames, rects: s.rects, fps: 0 })
     } else if (now - s.lastAt >= 250) {
       const fps = ((s.frames - s.lastFrames) * 1000) / (now - s.lastAt)
       s.lastAt = now
@@ -351,6 +352,8 @@ export function VncViewer({
         setSize({ w: p.framebufferWidth, h: p.framebufferHeight })
       }
       enqueue(p.rects ?? [], p.framebufferWidth, p.framebufferHeight)
+      // 首帧兜底：握手很快时 VNC_STATE(ready) 可能在订阅前就发完了
+      setState((prev) => (prev === 'ready' ? prev : 'ready'))
     })
   }, [sessionId, enqueue])
 
@@ -366,6 +369,7 @@ export function VncViewer({
 
   useEffect(() => {
     if (!sessionId) return
+    let cancelled = false
     const offs = [
       subscribe(Events.VNC_STATE, (p) => {
         if (p.sessionId !== sessionId) return
@@ -407,7 +411,24 @@ export function VncViewer({
         setMessage('远端发出响铃')
       }),
     ]
+    // 订阅建立后补查状态并请求整屏刷新，修复初始事件/静态首帧丢失
+    void invoke<'vnc', 'refresh', { sessionId: string }, { state: ConnectionState; error?: string }>(
+      'vnc',
+      'refresh',
+      { sessionId },
+    )
+      .then((res) => {
+        if (cancelled || !res) return
+        if (res.state === 'failed') {
+          setState('failed')
+          setMessage(res.error ?? 'VNC 连接失败')
+        } else if (res.state === 'ready') {
+          setState('ready')
+        }
+      })
+      .catch(() => undefined)
     return () => {
+      cancelled = true
       for (const off of offs) off()
     }
   }, [sessionId, bellMode, clipboardShare])

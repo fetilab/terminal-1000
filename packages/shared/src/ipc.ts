@@ -206,7 +206,7 @@ export const Actions = {
     'resize',
   ] as const,
 
-  vnc: ['connect', 'disconnect', 'sendPointer', 'sendKey', 'sendClipboard'] as const,
+  vnc: ['connect', 'disconnect', 'sendPointer', 'sendKey', 'sendClipboard', 'refresh'] as const,
 
   rdp: [
     'connect',

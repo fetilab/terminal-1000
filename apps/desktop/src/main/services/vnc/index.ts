@@ -107,6 +107,8 @@ interface VncSession {
   state: ConnectionState
   closed: boolean
   handshakeTimer: unknown
+  refreshPending?: boolean
+  lastError?: string
 }
 
 export class VncManager {
@@ -115,6 +117,8 @@ export class VncManager {
   private readonly createSocket: VncSocketFactory
   private readonly timer: VncTimer
   private readonly handshakeTimeoutMs: number
+  /** 已失败/结束的会话错误留痕，供渲染层挂载后 refresh 补查（初始事件可能早于订阅） */
+  private readonly failures = new Map<string, string>()
 
   constructor(options: VncManagerOptions) {
     this.sink = options.sink
@@ -232,6 +236,33 @@ export class VncManager {
     return { sent: true }
   }
 
+  /**
+   * 渲染层挂载后补查会话状态并强制一次整屏刷新。
+   *
+   * VNC 握手/首帧可能早于 VncViewer 订阅到达：状态事件和静态桌面首帧丢失后，
+   * 界面会卡在“连接中/0 帧”。这里在未就绪时登记 refreshPending，ServerInit 后
+   * 再请求一次非增量 FramebufferUpdate；已就绪则立即请求整屏刷新。
+   */
+  refresh(sessionId: string): { state: ConnectionState; error?: string } {
+    const session = this.sessions.get(sessionId)
+    if (!session) {
+      return { state: 'failed', error: this.failures.get(sessionId) ?? 'VNC 会话不存在或已断开' }
+    }
+    if (session.state === 'ready') {
+      session.protocol.requestFramebufferUpdate({ incremental: false })
+      this.flush(session)
+      return { state: session.state }
+    }
+    if (session.state === 'failed' || session.state === 'disconnected') {
+      return {
+        state: session.state,
+        ...(session.lastError === undefined ? {} : { error: session.lastError }),
+      }
+    }
+    session.refreshPending = true
+    return { state: session.state }
+  }
+
   shutdown(): void {
     for (const session of this.sessions.values()) {
       this.cleanup(session)
@@ -286,6 +317,11 @@ export class VncManager {
       case 'serverInit':
         this.clearHandshakeTimer(session)
         this.setState(session, 'ready')
+        if (session.refreshPending === true) {
+          session.refreshPending = false
+          // ServerInit 的初始全屏请求可能早于渲染层订阅；补发一次，保证界面拿到整屏
+          session.protocol.requestFramebufferUpdate({ incremental: false })
+        }
         break
       case 'desktopSize':
         // 尺寸变化随下一帧的 VNC_FRAME 一起给 UI（framebufferWidth/Height）
@@ -351,6 +387,8 @@ export class VncManager {
 
   private fail(session: VncSession, message: string): void {
     if (session.closed) return
+    session.lastError = message
+    this.failures.set(session.sessionId, message)
     this.sink.error(session.sessionId, message)
     this.cleanup(session)
     this.setState(session, 'failed', message)
@@ -511,5 +549,10 @@ export const vncHandlers: Record<string, IpcHandler> = {
   sendClipboard: (payload, ctx) => {
     const { sessionId, text } = parseInput(clipboardSchema, payload)
     return getManager(ctx).sendClipboard(sessionId, text)
+  },
+
+  refresh: (payload, ctx) => {
+    const { sessionId } = parseInput(sessionSchema, payload)
+    return getManager(ctx).refresh(sessionId)
   },
 }
