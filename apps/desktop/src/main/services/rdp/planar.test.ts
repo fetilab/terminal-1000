@@ -101,4 +101,26 @@ describe('RDP 6.0 平面位图解码（[MS-RDPEGDI] 2.2.2.5）', () => {
     expect(px(1)).toEqual([20, 60, 100, 255])
     expect(px(3)).toEqual([40, 80, 120, 255])
   })
+
+  it('planar 位图默认按 bottom-up 翻转，bottomUp:false 则保持原序', () => {
+    // 1×2，未压缩：源行0=(10,50,90) 是底行，源行1=(20,60,100) 是顶行
+    const data = new Uint8Array([0x20, 10, 20, 50, 60, 90, 100])
+    const topDown = decodeBitmap({
+      data,
+      width: 1,
+      height: 2,
+      bpp: 32,
+      compressed: true,
+      bottomUp: false,
+    })
+    expect(Array.from(topDown)).toEqual([10, 50, 90, 255, 20, 60, 100, 255])
+    const bottomUp = decodeBitmap({
+      data,
+      width: 1,
+      height: 2,
+      bpp: 32,
+      compressed: true,
+    })
+    expect(Array.from(bottomUp)).toEqual([20, 60, 100, 255, 10, 50, 90, 255])
+  })
 })

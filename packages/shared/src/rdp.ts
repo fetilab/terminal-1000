@@ -523,6 +523,7 @@ export function decodePlanar(
   src: Uint8Array,
   width: number,
   height: number,
+  flipVertical = false,
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(width * height * 4)
   if (width <= 0 || height <= 0 || src.length === 0) return out
@@ -569,7 +570,20 @@ export function decodePlanar(
       out[i + 2] = ((out[i + 2] ?? 0) << cll) & 0xff
     }
   }
-  // 注意：planar 数据本身就是**自上而下**的行序（不像 interleaved 那样自下而上）
+  // RDP 位图（含 32bpp planar）是**自下而上**行序；xrdp 会把整屏切成 3 行高的横条，
+  // 不翻转会让每个横条内部上下颠倒（复杂内容表现为横向撕裂/文字错位）。
+  if (flipVertical && height > 1) {
+    const words = new Uint32Array(out.buffer)
+    for (let y = 0; y < Math.floor(height / 2); y += 1) {
+      const top = y * width
+      const bottom = (height - 1 - y) * width
+      for (let x = 0; x < width; x += 1) {
+        const t = words[top + x] ?? 0
+        words[top + x] = words[bottom + x] ?? 0
+        words[bottom + x] = t
+      }
+    }
+  }
   return out
 }
 
@@ -830,7 +844,7 @@ export function decodeBitmap(o: {
   let rawBpp = bpp
   if (compressed && bpp >= 32) {
     // 32bpp 压缩走的是 RDP 6.0 平面编码（见 decodePlanar），不是 interleaved RLE
-    return decodePlanar(o.data, width, height)
+    return decodePlanar(o.data, width, height, o.bottomUp !== false)
   }
   if (compressed) {
     // interleaved RLE 只覆盖 8/15/16/24 bpp
