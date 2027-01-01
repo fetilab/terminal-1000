@@ -373,7 +373,7 @@ describe('VncManager：帧与输入', () => {
     expect(sink.clips).toHaveLength(0)
   })
 
-  it('sendPointer / sendKey 写出正确报文', () => {
+ it('sendPointer / sendKey 写出正确报文', () => {
     const { manager, sockets, connection } = setup()
     const { sessionId } = manager.connect(connection)
     const socket = sockets[0] as FakeSocket
@@ -387,7 +387,45 @@ describe('VncManager：帧与输入', () => {
     expect(written.readUInt8(0)).toBe(5) // PointerEvent
     expect(written.readUInt16BE(2)).toBe(100)
     expect(written.readUInt8(6)).toBe(4) // KeyEvent
-    expect(written.readUInt32BE(10)).toBe(0xff0d)
+   expect(written.readUInt32BE(10)).toBe(0xff0d)
+ })
+
+  it('sendWheel 连发滚轮按下与释放两条 PointerEvent（button4=8 / button5=16）', () => {
+    const { manager, sockets, connection } = setup()
+    const { sessionId } = manager.connect(connection)
+    const socket = sockets[0] as FakeSocket
+    driveHandshake(socket)
+    socket.written.length = 0
+
+    expect(manager.sendWheel(sessionId, 12, 34, 1)).toEqual({ sent: true })
+    let written = socket.allWritten()
+    expect(written.length).toBe(12)
+    expect([written.readUInt8(0), written.readUInt8(1)]).toEqual([5, 8])
+    expect([written.readUInt16BE(2), written.readUInt16BE(4)]).toEqual([12, 34])
+    expect([written.readUInt8(6), written.readUInt8(7)]).toEqual([5, 0])
+
+    socket.written.length = 0
+    expect(manager.sendWheel(sessionId, 1, 2, -1, 1)).toEqual({ sent: true })
+    written = socket.allWritten()
+    expect([written.readUInt8(0), written.readUInt8(1)]).toEqual([5, 17])
+    expect([written.readUInt8(6), written.readUInt8(7)]).toEqual([5, 1])
+  })
+
+  it('sendWheel：viewOnly / 未就绪时拒绝且不写 socket', () => {
+    const viewOnly = setup({ viewOnly: true })
+    const { sessionId } = viewOnly.manager.connect(viewOnly.connection)
+    const socket = viewOnly.sockets[0] as FakeSocket
+    driveHandshake(socket)
+    socket.written.length = 0
+    expect(viewOnly.manager.sendWheel(sessionId, 1, 1, 1)).toEqual({
+      sent: false,
+      ignored: 'viewOnly',
+    })
+    expect(socket.written).toHaveLength(0)
+
+    const notReady = setup()
+    const s = notReady.manager.connect(notReady.connection)
+    expect(notReady.manager.sendWheel(s.sessionId, 1, 1, 1).sent).toBe(false)
   })
 
   it('★ viewOnly：不发任何键鼠（也不写 socket）', () => {

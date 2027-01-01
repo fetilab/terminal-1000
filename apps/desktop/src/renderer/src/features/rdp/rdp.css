@@ -17,6 +17,8 @@
   display: grid;
   place-items: center;
   background: var(--t1000-bg-sunken);
+  /* 画面是像素内容，缩放时不要做平滑插值，否则文字会糊 */
+  image-rendering: pixelated;
 }
 
 .rdp-canvas {

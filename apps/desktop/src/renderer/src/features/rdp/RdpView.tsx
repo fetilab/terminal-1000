@@ -330,7 +330,8 @@ export function RdpView({
 
   const canvasStyle = useMemo<React.CSSProperties>(() => {
     if (scale === 'actual') return { width: size.w, height: size.h, maxWidth: 'none', maxHeight: 'none' }
-    return { maxWidth: '100%', maxHeight: '100%' }
+    // 与 VNC 默认的 scaleViewport 一致：按容器宽度等比自适应（支持放大/缩小）
+    return { width: '100%', height: 'auto' }
   }, [scale, size])
 
   return (

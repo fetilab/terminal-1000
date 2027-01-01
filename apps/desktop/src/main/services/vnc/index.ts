@@ -218,6 +218,29 @@ export class VncManager {
   }
 
   /**
+   * 鼠标滚轮：RFB 约定 button4(bit3=8) = 上滚，button5(bit4=16) = 下滚。
+   * 服务端按「按下 + 释放」的瞬时掩码识别一次滚轮，必须连发两条 PointerEvent。
+   */
+  sendWheel(
+    sessionId: string,
+    x: number,
+    y: number,
+    delta: number,
+    buttonMask = 0,
+  ): { sent: boolean; ignored?: string } {
+    const session = this.require(sessionId)
+    if (session.connection.viewOnly === true) return { sent: false, ignored: 'viewOnly' }
+    if (session.state !== 'ready') return { sent: false, ignored: `会话未就绪（${session.state}）` }
+    if (delta === 0) return { sent: false, ignored: 'delta=0' }
+    const wheelBit = delta > 0 ? 8 : 16
+    const base = buttonMask & 0xff
+    session.protocol.sendPointer((base | wheelBit) & 0xff, x, y)
+    session.protocol.sendPointer(base, x, y)
+    this.flush(session)
+    return { sent: true }
+  }
+
+  /**
    * 把本地剪贴板发给远端。
    *
    * viewOnly 只限制键鼠输入，但剪贴板也是输入通道，同样不发；
@@ -463,6 +486,14 @@ const keySchema = z.object({
   keysym: z.number().int().min(0),
 })
 
+const wheelSchema = z.object({
+  sessionId: z.string().min(1),
+  x: z.number().int(),
+  y: z.number().int(),
+  delta: z.number().int().min(-10).max(10),
+  buttonMask: z.number().int().min(0).max(255).optional(),
+})
+
 const clipboardSchema = z.object({
   sessionId: z.string().min(1),
   /** 文本上限与 clipboard 域一致，防止一个超大字符串把 IPC 打爆 */
@@ -548,6 +579,11 @@ export const vncHandlers: Record<string, IpcHandler> = {
   sendKey: (payload, ctx) => {
     const { sessionId, down, keysym } = parseInput(keySchema, payload)
     return getManager(ctx).sendKey(sessionId, down, keysym)
+  },
+
+  sendWheel: (payload, ctx) => {
+    const { sessionId, x, y, delta, buttonMask } = parseInput(wheelSchema, payload)
+    return getManager(ctx).sendWheel(sessionId, x, y, delta, buttonMask ?? 0)
   },
 
   sendClipboard: (payload, ctx) => {

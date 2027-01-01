@@ -235,6 +235,7 @@ export function VncViewer({
   const statsRef = useRef({ frames: 0, rects: 0, lastAt: 0, lastFrames: 0 })
 
   const bellMode = useStoreShallow((s) => ({ bell: s.bellMode })).bell
+  const ready = state === 'ready'
 
   /* ── 绘制 ─────────────────────────────────────── */
 
@@ -436,7 +437,7 @@ export function VncViewer({
   /* ── 输入转发 ─────────────────────────────────── */
 
   /** 画布坐标：把 DOM 坐标换算回**帧缓冲坐标**（画布可能被 CSS 缩放） */
-  const toFb = (e: React.MouseEvent<HTMLCanvasElement>): { x: number; y: number } | null => {
+  const toFb = (e: { clientX: number; clientY: number }): { x: number; y: number } | null => {
     const canvas = canvasRef.current
     if (!canvas) return null
     const rect = canvas.getBoundingClientRect()
@@ -461,6 +462,27 @@ export function VncViewer({
     }).catch(() => undefined)
   }
 
+  /** 滚轮必须用非被动原生监听，才能 preventDefault 阻止外层滚动并把滚轮交给远端 */
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas || !sessionId || viewOnly || !ready) return
+    const onWheelNative = (e: WheelEvent): void => {
+      if (e.deltaY === 0) return
+      e.preventDefault()
+      const pos = toFb(e)
+      if (!pos) return
+      void invoke<'vnc', 'sendWheel', Record<string, unknown>, unknown>('vnc', 'sendWheel', {
+        sessionId,
+        x: pos.x,
+        y: pos.y,
+        delta: e.deltaY < 0 ? 1 : -1,
+        buttonMask: toButtonMask(e.buttons),
+      }).catch(() => undefined)
+    }
+    canvas.addEventListener('wheel', onWheelNative, { passive: false })
+    return () => canvas.removeEventListener('wheel', onWheelNative)
+  }, [sessionId, viewOnly, ready])
+
   const onKey = (e: React.KeyboardEvent, down: boolean): void => {
     if (viewOnly || !sessionId) return
     const keysym = toKeysym(e)
@@ -482,7 +504,6 @@ export function VncViewer({
     return {}
   }, [size, clipViewport, scaleViewport])
 
-  const ready = state === 'ready'
   useSessionClipboardSync({ kind: 'vnc', sessionId, enabled: clipboardShare && !viewOnly, ready })
 
   return (
