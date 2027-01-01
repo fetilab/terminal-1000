@@ -201,6 +201,7 @@ function toButtonMask(buttons: number): number {
 export interface VncViewerProps {
   sessionId: string | undefined
   title: string
+  subtitle?: string
   /** 只读：一个输入事件都不发 */
   viewOnly: boolean
   scaleViewport: boolean
@@ -216,6 +217,7 @@ export interface VncViewerProps {
 export function VncViewer({
   sessionId,
   title,
+  subtitle,
   viewOnly,
   scaleViewport,
   clipViewport,
@@ -608,6 +610,7 @@ export function VncViewer({
         <Badge tone={ready ? 'ok' : state === 'failed' ? 'danger' : 'accent'}>
           {STATE_LABEL[state] ?? state}
         </Badge>
+        {subtitle ? <span className="term-toolbar__meta">{subtitle}</span> : null}
         {viewOnly ? <Badge tone="warn">只读（不回送键鼠）</Badge> : null}
         {size ? (
           <span className="term-toolbar__meta">
@@ -687,11 +690,6 @@ export function VncViewer({
         ) : null}
       </div>
 
-      <div className="term-pane__status">
-        <span>{viewOnly ? '只读模式：不会发送任何键鼠事件' : '鼠标键盘已转发（X11 keysym）'}</span>
-        <div style={{ flex: 1 }} />
-        <span>缩放 {fitMode ? '自适应（完整显示）' : '原始'} · 不裁剪</span>
-      </div>
     </div>
   )
 }

@@ -47,6 +47,7 @@ const STATE_LABEL: Record<string, string> = {
 export interface RdpViewProps {
   sessionId: string | undefined
   title: string
+  subtitle?: string
   host: string
   width: number
   height: number
@@ -70,6 +71,7 @@ const BUTTONS: Record<number, 'left' | 'right' | 'middle'> = {
 export function RdpView({
   sessionId,
   title,
+  subtitle,
   host,
   width,
   height,
@@ -430,10 +432,11 @@ export function RdpView({
         <Badge tone={ready ? 'ok' : state === 'failed' ? 'danger' : 'accent'}>
           {STATE_LABEL[state] ?? state}
         </Badge>
-        <span className="term-toolbar__meta">
+        {subtitle ? <span className="term-toolbar__meta">{subtitle}</span> : null}
+       <span className="term-toolbar__meta">
           {size.w}×{size.h}
           {ready ? ` · ${String(stats.frames)} 帧 · ${stats.fps.toFixed(1)} fps · ${String(stats.kbps)} KB/s` : ''}
-        </span>
+       </span>
         <div className="t-toolbar__spacer" />
         <Button size="sm" variant="ghost" icon="refresh" onClick={() => void sendCad()}>
           Ctrl+Alt+Del
@@ -530,14 +533,6 @@ export function RdpView({
         ) : null}
       </div>
 
-      <div className="term-pane__status">
-        <span>
-          {focused ? '键盘已聚焦（按键直接发给远端）' : '点击画面后键盘生效'}
-          {captureKeys ? '' : ' · 键盘捕获已关闭'}
-        </span>
-        <div style={{ flex: 1 }} />
-        <span>自研 RDP 协议栈 · 鼠标/键盘/剪贴板已转发</span>
-      </div>
     </div>
   )
 }

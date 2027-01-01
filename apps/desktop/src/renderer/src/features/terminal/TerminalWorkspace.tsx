@@ -274,6 +274,7 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
         <div className="term-tabs__spacer" />
       </div>
 
+      {active?.kind !== 'vnc' && active?.kind !== 'rdp' ? (
       <div className={`term-toolbar${toolbarVisible ? '' : ' term-toolbar--hidden'}`}>
         <span className="term-toolbar__title">{mono.title}</span>
         <Badge tone={STATE_TONE[mono.state] ?? 'default'}>
@@ -380,6 +381,7 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
         />
         ) : null}
       </div>
+      ) : null}
 
       {activeGroup?.mode === 'broadcast' ? (
         <div className="bc-ribbon" role="status">
@@ -483,6 +485,7 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
                       title={tab.title}
                       viewOnly={(conn as VncConnection | undefined)?.viewOnly === true}
                       clipboardShare={(conn as VncConnection | undefined)?.clipboardShare !== false}
+                      subtitle={mono.subtitle}
                       scaleViewport={(conn as VncConnection | undefined)?.scaleViewport === true}
                       clipViewport={(conn as VncConnection | undefined)?.clipViewport === true}
                       displayMode={(conn as VncConnection | undefined)?.displayMode ?? 'follow-window'}
@@ -498,6 +501,7 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
                       height={(conn as RdpConnection | undefined)?.height ?? 800}
                       displayMode={(conn as RdpConnection | undefined)?.displayMode ?? 'follow-window'}
                       clipboardShare={(conn as RdpConnection | undefined)?.clipboardShare !== false}
+                      subtitle={mono.subtitle}
                       storeState={tab.state === 'idle' ? undefined : tab.state}
                       {...(tab.message === undefined ? {} : { errorMessage: tab.message })}
                     />
