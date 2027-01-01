@@ -14,7 +14,7 @@
  * 连接选项的实际用法（对应 `VncConnection`）：
  * - `viewOnly`：本端不发任何键鼠（sendPointer/sendKey 直接返回 ignored）
  * - `shared`：作为 ClientInit 的 shared 标志；false 时请求独占会话
- * - `qualityLevel` / `compressionLevel`：映射到 QualityLevel(-256) / CompressLevel(-247) 伪编码
+ * - `qualityLevel` / `compressionLevel`：映射到 TigerVNC QualityLevel(-32+档位) / CompressLevel(-256+档位) 伪编码
  * - `scaleViewport` / `clipViewport`：**渲染层行为**（后端不做缩放/裁剪），
  *   这里只把它们原样回给 UI，避免"后端假装支持其实没做"
  */

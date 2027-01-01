@@ -52,8 +52,10 @@ export const ENCODING_HEXTILE = 5
 /** 伪编码（负数用 int32 表示） */
 export const PSEUDO_ENCODING_DESKTOP_SIZE = -223
 export const PSEUDO_ENCODING_LAST_RECT = -224
-export const PSEUDO_ENCODING_COMPRESS_LEVEL = -247
-export const PSEUDO_ENCODING_QUALITY_LEVEL = -256
+/** TigerVNC 伪编码：档位 0..9 直接用编码号表示，没有额外参数。
+ *  CompressLevel0..9 = -256..-247；QualityLevel0..9 = -32..-23 */
+export const PSEUDO_ENCODING_COMPRESS_LEVEL = -256
+export const PSEUDO_ENCODING_QUALITY_LEVEL = -32
 
 /** 客户端 → 服务端 消息类型 */
 export const CLIENT_SET_PIXEL_FORMAT = 0
@@ -1124,8 +1126,9 @@ export class RfbProtocol {
   /**
    * SetEncodings：真实编码 + 伪编码。
    *
-   * QualityLevel(-256) / CompressLevel(-247) 是**带 4 字节参数的伪编码**：
-   * 在列表里就是「编码号 + 参数值」两个 4 字节。
+   * TigerVNC 的 QualityLevel0..9(-32..-23) / CompressLevel0..9(-256..-247)
+   * 是**单独占用一个 4 字节编码号**的伪编码，不是“编码号 + 参数”——多写参数
+   * 会让服务端把后面的消息字节当成新消息，报 Unknown QEMU submessage。
    */
   private queueSetEncodings(): void {
     const items: Buffer[] = []
@@ -1139,11 +1142,11 @@ export class RfbProtocol {
 
     const quality = clampLevel(this.options.qualityLevel)
     if (quality !== null) {
-      items.push(pseudoEncoding(PSEUDO_ENCODING_QUALITY_LEVEL, quality))
+      items.push(pseudoEncoding(PSEUDO_ENCODING_QUALITY_LEVEL + quality))
     }
     const compression = clampLevel(this.options.compressionLevel)
     if (compression !== null) {
-      items.push(pseudoEncoding(PSEUDO_ENCODING_COMPRESS_LEVEL, compression))
+      items.push(pseudoEncoding(PSEUDO_ENCODING_COMPRESS_LEVEL + compression))
     }
     // 让服务端把「尺寸变化」与「矩形列表结束」也告诉我们
     items.push(pseudoEncoding(PSEUDO_ENCODING_DESKTOP_SIZE))

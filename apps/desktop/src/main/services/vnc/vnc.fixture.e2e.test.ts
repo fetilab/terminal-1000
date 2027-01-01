@@ -341,10 +341,10 @@ describe('VNC 端到端（进程内 RFB 服务端夹具，默认运行）', () =
     const h = connectTo(fixture, { authType: 'none', qualityLevel: 7, compressionLevel: 3 })
     await waitFor(() => fixture.requestedEncodings.length > 0, 'SetEncodings')
 
-    expect(fixture.requestedEncodings).toEqual([1, 5, 0, -256, -247, -223, -224])
+    expect(fixture.requestedEncodings).toEqual([1, 5, 0, -25, -253, -223, -224])
     expect(fixture.encodingLevels).toEqual([
-      { encoding: -256, value: 7 },
-      { encoding: -247, value: 3 },
+      { encoding: -32, value: 7 },
+      { encoding: -256, value: 3 },
     ])
     expect(h.errors).toEqual([])
   })

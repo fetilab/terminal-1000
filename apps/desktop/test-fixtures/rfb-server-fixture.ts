@@ -19,7 +19,7 @@
  * - 安全类型列表：None(1) / VNC Authentication(2)
  * - VNC 认证：16 字节 challenge → 校验 DES 应答 → SecurityResult（失败带原因文本）
  * - ClientInit(shared) → ServerInit（宽高 + 像素格式 + 桌面名）
- * - SetPixelFormat / SetEncodings（含 QualityLevel / CompressLevel 带参伪编码）
+ * - SetPixelFormat / SetEncodings（含 TigerVNC QualityLevel/CompressLevel 编码号）
  * - FramebufferUpdateRequest → Raw / CopyRect / DesktopSize / LastRect(0xFFFF 计数)
  * - Bell / ServerCutText；并记录 ClientCutText / PointerEvent / KeyEvent
  */
@@ -40,8 +40,9 @@ const ENC_RAW = 0
 const ENC_COPY_RECT = 1
 const ENC_DESKTOP_SIZE = -223
 const ENC_LAST_RECT = -224
-const ENC_QUALITY_LEVEL = -256
-const ENC_COMPRESS_LEVEL = -247
+/** TigerVNC 档位伪编码基址：QualityLevel0..9=-32..-23，CompressLevel0..9=-256..-247 */
+const ENC_QUALITY_LEVEL = -32
+const ENC_COMPRESS_LEVEL = -256
 
 const CLIENT_SET_PIXEL_FORMAT = 0
 const CLIENT_SET_ENCODINGS = 2
@@ -456,11 +457,11 @@ export class RfbServerFixture {
         const encoding = buf.readInt32BE(offset)
         offset += 4
         encodings.push(encoding)
-        // QualityLevel / CompressLevel 是带 4 字节参数的伪编码（TightVNC 约定）
-        if (encoding === ENC_QUALITY_LEVEL || encoding === ENC_COMPRESS_LEVEL) {
-          if (offset + 4 > buf.length) return 0
-          levels.push({ encoding, value: buf.readInt32BE(offset) })
-          offset += 4
+        // TigerVNC 用编码号区间表示档位（QualityLevel0..9 / CompressLevel0..9）
+        if (encoding >= ENC_QUALITY_LEVEL && encoding <= ENC_QUALITY_LEVEL + 9) {
+          levels.push({ encoding: ENC_QUALITY_LEVEL, value: encoding - ENC_QUALITY_LEVEL })
+        } else if (encoding >= ENC_COMPRESS_LEVEL && encoding <= ENC_COMPRESS_LEVEL + 9) {
+          levels.push({ encoding: ENC_COMPRESS_LEVEL, value: encoding - ENC_COMPRESS_LEVEL })
         }
       }
       this.requestedEncodings = encodings

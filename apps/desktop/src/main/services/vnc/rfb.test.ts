@@ -131,7 +131,7 @@ function handshake(
   return { protocol, events }
 }
 
-/** 解析 SetEncodings 报文，验证编码列表与伪编码参数 */
+/** 解析 SetEncodings 报文，验证编码列表（每项固定 4 字节） */
 function parseSetEncodings(buf: Buffer): { count: number; encodings: number[]; pseudo: Map<number, number> } {
   const count = buf.readUInt16BE(2)
   const encodings: number[] = []
@@ -141,11 +141,6 @@ function parseSetEncodings(buf: Buffer): { count: number; encodings: number[]; p
     const value = buf.readInt32BE(offset)
     offset += 4
     encodings.push(value)
-    // TightVNC 约定：这两个伪编码后面跟 4 字节参数
-    if (value === PSEUDO_ENCODING_QUALITY_LEVEL || value === PSEUDO_ENCODING_COMPRESS_LEVEL) {
-      pseudo.set(value, buf.readInt32BE(offset))
-      offset += 4
-    }
   }
   return { count, encodings, pseudo }
 }
@@ -455,13 +450,15 @@ describe('ServerInit 与像素格式', () => {
     // 服务端格式 == 首选格式 → 不发 SetPixelFormat
     expect(out.readUInt8(0)).toBe(CLIENT_SET_ENCODINGS)
 
-    const setEncodings = out.subarray(0, 4 + 36)
+    // 3 个真实编码 + Quality/Compress + DesktopSize/LastRect = 7 项 × 4 字节
+    expect(out.length).toBe(4 + 7 * 4 + 10)
+    const setEncodings = out.subarray(0, 4 + 7 * 4)
     const parsed = parseSetEncodings(setEncodings)
     expect(parsed.encodings).toContain(ENCODING_COPY_RECT)
     expect(parsed.encodings).toContain(ENCODING_RAW)
-    // 伪编码参数真的带上了
-    expect(parsed.pseudo.get(PSEUDO_ENCODING_QUALITY_LEVEL)).toBe(6)
-    expect(parsed.pseudo.get(PSEUDO_ENCODING_COMPRESS_LEVEL)).toBe(2)
+    // TigerVNC 用编码号区间表示档位（不是带参伪编码）
+    expect(parsed.encodings).toContain(PSEUDO_ENCODING_QUALITY_LEVEL + 6) // -26
+    expect(parsed.encodings).toContain(PSEUDO_ENCODING_COMPRESS_LEVEL + 2) // -254
 
     // 末尾是首次（非增量）帧请求
     const tail = out.subarray(out.length - 10)
