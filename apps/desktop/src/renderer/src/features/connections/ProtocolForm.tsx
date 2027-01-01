@@ -51,7 +51,7 @@ const KIND_LABEL: Record<ProtocolKind, string> = {
 
 /* ── 字段声明 ─────────────────────────────────── */
 
-type FieldKind = 'text' | 'password' | 'number' | 'switch' | 'select' | 'textarea'
+type FieldKind = 'text' | 'password' | 'number' | 'switch' | 'select' | 'textarea' | 'resolution'
 
 interface FieldSpec {
   path: string
@@ -79,6 +79,43 @@ interface SectionSpec {
 }
 
 type Draft = Record<string, unknown>
+
+interface ResolutionPreset {
+  value: string
+  label: string
+  width: number
+  height: number
+}
+
+/** 分辨率预设：当前屏幕/1、/2、/3 + 常见标准规格；屏幕上读的是物理像素。 */
+function buildResolutionPresets(): ResolutionPreset[] {
+  const dpr = window.devicePixelRatio || 1
+  const screenW = Math.max(1, Math.round((window.screen?.width ?? 1920) * dpr))
+  const screenH = Math.max(1, Math.round((window.screen?.height ?? 1080) * dpr))
+  const even = (n: number): number => Math.max(2, Math.round(n / 2) * 2)
+  const out: ResolutionPreset[] = []
+  const seen = new Set<string>()
+  const add = (w: number, h: number, note: string): void => {
+    const key = `${w}x${h}`
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push({ value: key, width: w, height: h, label: `${w}×${h}（${note}）` })
+  }
+  add(even(screenW), even(screenH), '当前屏幕')
+  add(even(screenW / 2), even(screenH / 2), '屏幕 1/2')
+  add(even(screenW / 3), even(screenH / 3), '屏幕 1/3')
+  for (const [w, h, note] of [
+    [1920, 1080, '1080p'],
+    [1600, 900, '1600×900'],
+    [1366, 768, '1366×768'],
+    [1280, 800, '1280×800'],
+    [1280, 720, '720p'],
+    [1024, 768, '1024×768'],
+  ] as const) {
+    add(w, h, note)
+  }
+  return out
+}
 
 const GROUPS_FIELD: FieldSpec = {
   path: 'groupId',
@@ -172,18 +209,10 @@ const SPECS: Record<ProtocolKind, SectionSpec[]> = {
         },
         {
           path: 'width',
-          label: '宽度 (px)',
-          kind: 'number',
-          min: 320,
-          max: 8192,
-          when: (d) => d.displayMode === 'fixed-resolution',
-        },
-        {
-          path: 'height',
-          label: '高度 (px)',
-          kind: 'number',
-          min: 240,
-          max: 8192,
+          label: '分辨率',
+          kind: 'resolution',
+          wide: true,
+          hint: '连接协商时请求该分辨率；也可自定义宽高',
           when: (d) => d.displayMode === 'fixed-resolution',
         },
         {
@@ -224,6 +253,29 @@ const SPECS: Record<ProtocolKind, SectionSpec[]> = {
       ],
     },
     {
+      title: '显示',
+      fields: [
+        {
+          path: 'displayMode',
+          label: '分辨率模式',
+          kind: 'select',
+          options: [
+            { value: 'follow-window', label: '自适应（跟随窗口/动态调整）' },
+            { value: 'fixed-resolution', label: '固定分辨率' },
+          ],
+          hint: '服务端支持动态分辨率时按窗口大小调整远端分辨率；不支持时等比完整显示',
+        },
+        {
+          path: 'width',
+          label: '分辨率',
+          kind: 'resolution',
+          wide: true,
+          hint: '连接时请求该分辨率（需服务端支持 SetDesktopSize）',
+          when: (d) => d.displayMode === 'fixed-resolution',
+        },
+      ],
+    },
+    {
       title: '会话行为',
       fields: [
         {
@@ -239,8 +291,7 @@ const SPECS: Record<ProtocolKind, SectionSpec[]> = {
           kind: 'switch',
           hint: '双向同步本机与远端剪贴板文本；关闭后不自动同步（仍可手动取回）',
         },
-        { path: 'scaleViewport', label: '缩放视口', kind: 'switch' },
-        { path: 'clipViewport', label: '裁剪视口', kind: 'switch' },
+        { path: 'scaleViewport', label: '适应窗口（完整显示，不裁剪）', kind: 'switch' },
       ],
     },
     {
@@ -374,6 +425,9 @@ function draftFrom(kind: ProtocolKind, existing: UiConnection | undefined): Draf
       assignPath(d, 'authType', 'vnc-password')
       assignPath(d, 'clipboardShare', true)
       assignPath(d, 'scaleViewport', true)
+      assignPath(d, 'displayMode', 'follow-window')
+      assignPath(d, 'width', 1280)
+      assignPath(d, 'height', 800)
       assignPath(d, 'qualityLevel', 6)
       assignPath(d, 'compressionLevel', 2)
     }
@@ -423,6 +477,9 @@ function draftFrom(kind: ProtocolKind, existing: UiConnection | undefined): Draf
     d.shared = conn.shared ?? false
     d.scaleViewport = conn.scaleViewport ?? true
     d.clipViewport = conn.clipViewport ?? false
+    d.displayMode = conn.displayMode ?? 'follow-window'
+    d.width = conn.width ?? 1280
+    d.height = conn.height ?? 800
     d.qualityLevel = conn.qualityLevel ?? 6
     d.compressionLevel = conn.compressionLevel ?? 2
   }
@@ -455,6 +512,7 @@ export interface ProtocolFormProps {
 export default function ProtocolForm({ kind, existingId }: ProtocolFormProps): React.JSX.Element {
   const existing = existingId ? getConnection(existingId) : undefined
   const [draft, setDraft] = useState<Draft>(() => draftFrom(kind, existing))
+  const [customResolution, setCustomResolution] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
   const [templates, setTemplates] = useState<Array<{ id: string; name: string; description: string; rules: Array<{ from: string; to: string }> }>>([])
@@ -549,7 +607,7 @@ export default function ProtocolForm({ kind, existingId }: ProtocolFormProps): R
 
     if (kind === 'rdp' && !String(draft.username ?? '').trim()) next.username = 'RDP 需要用户名'
 
-    if (kind === 'rdp' && draft.displayMode === 'fixed-resolution') {
+    if ((kind === 'rdp' || kind === 'vnc') && draft.displayMode === 'fixed-resolution') {
       const w = num(draft.width)
       const h = num(draft.height)
       if (w === undefined || w < 320 || w > 8192) next.width = '宽度需在 320–8192 之间'
@@ -655,6 +713,9 @@ export default function ProtocolForm({ kind, existingId }: ProtocolFormProps): R
         clipboardShare: draft.clipboardShare !== false,
         scaleViewport: draft.scaleViewport === true,
         clipViewport: draft.clipViewport === true,
+        displayMode: (draft.displayMode as 'follow-window' | 'fixed-resolution') ?? 'follow-window',
+        ...(num(draft.width) === undefined ? {} : { width: num(draft.width) }),
+        ...(num(draft.height) === undefined ? {} : { height: num(draft.height) }),
         qualityLevel: num(draft.qualityLevel) ?? 6,
         compressionLevel: num(draft.compressionLevel) ?? 2,
       }) as unknown as Connection
@@ -687,6 +748,7 @@ export default function ProtocolForm({ kind, existingId }: ProtocolFormProps): R
   }
 
   const sections = SPECS[kind]
+  const resolutionPresets = useMemo(() => buildResolutionPresets(), [])
 
   return (
     <div>
@@ -732,6 +794,70 @@ export default function ProtocolForm({ kind, existingId }: ProtocolFormProps): R
                   return (
                     <Field key={f.path} label={f.label} hint={f.hint} error={err} className={f.wide ? 't-grid__span2' : undefined}>
                       <TextArea value={String(value ?? '')} rows={2} onChange={(e) => set(f.path, e.target.value)} />
+                    </Field>
+                  )
+                }
+                if (f.kind === 'resolution') {
+                  const w = num(draft.width)
+                  const h = num(draft.height)
+                  const matched = resolutionPresets.find((p) => p.width === w && p.height === h)
+                  const presetKey = customResolution ? 'custom' : (matched?.value ?? 'custom')
+                  const wErr = errors.width
+                  const hErr = errors.height
+                  return (
+                    <Field
+                      key={f.path}
+                      label={f.label}
+                      hint={f.hint}
+                      error={err ?? wErr ?? hErr}
+                      className={f.wide ? 't-grid__span2' : undefined}
+                    >
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                        <Select
+                          value={presetKey}
+                          options={[
+                            ...resolutionPresets.map((p) => ({ value: p.value, label: p.label })),
+                            { value: 'custom', label: '自定义分辨率…' },
+                          ]}
+                          onChange={(e) => {
+                            const key = e.target.value
+                            if (key === 'custom') {
+                              if (num(draft.width) === undefined) set('width', 1280)
+                              if (num(draft.height) === undefined) set('height', 800)
+                              setCustomResolution(true)
+                              return
+                            }
+                            const preset = resolutionPresets.find((p) => p.value === key)
+                            if (preset) {
+                              setCustomResolution(false)
+                              set('width', preset.width)
+                              set('height', preset.height)
+                            }
+                          }}
+                          invalid={Boolean(wErr || hErr)}
+                        />
+                        {presetKey === 'custom' ? (
+                          <>
+                            <TextInput
+                              type="number"
+                              value={w === undefined ? '' : String(w)}
+                              placeholder="宽"
+                              mono
+                              invalid={Boolean(wErr)}
+                              onChange={(e) => set('width', e.target.value)}
+                            />
+                            <span>×</span>
+                            <TextInput
+                              type="number"
+                              value={h === undefined ? '' : String(h)}
+                              placeholder="高"
+                              mono
+                              invalid={Boolean(hErr)}
+                              onChange={(e) => set('height', e.target.value)}
+                            />
+                          </>
+                        ) : null}
+                      </div>
                     </Field>
                   )
                 }

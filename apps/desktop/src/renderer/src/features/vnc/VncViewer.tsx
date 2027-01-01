@@ -41,6 +41,8 @@ import './vnc.css'
 import { copyText } from '../../lib/clipboard'
 import { applyRemoteClipboard } from '../../lib/clipboardSync'
 import { useSessionClipboardSync } from '../../lib/sessionClipboard'
+import { containSize, useElementSize } from '../../lib/fit'
+import { useFullscreen } from '../../lib/fullscreen'
 
 interface FrameRect {
   x: number
@@ -203,6 +205,10 @@ export interface VncViewerProps {
   viewOnly: boolean
   scaleViewport: boolean
   clipViewport: boolean
+  /** 显示模式：follow-window 支持服务端 SetDesktopSize 时按窗口调整；fixed-resolution 固定 */
+  displayMode?: 'follow-window' | 'fixed-resolution'
+  resolutionWidth?: number
+  resolutionHeight?: number
   /** 是否启用与本地系统剪贴板的自动双向同步 */
   clipboardShare: boolean
 }
@@ -213,9 +219,14 @@ export function VncViewer({
   viewOnly,
   scaleViewport,
   clipViewport,
+  displayMode = 'follow-window',
+  resolutionWidth,
+  resolutionHeight,
   clipboardShare,
 }: VncViewerProps): React.JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const stage = useElementSize<HTMLDivElement>()
+  const fullscreen = useFullscreen<HTMLDivElement>()
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null)
   /** 远端尺寸；画布按原尺寸，显示缩放交给 CSS */
   const sizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 })
@@ -230,6 +241,8 @@ export function VncViewer({
   const [message, setMessage] = useState<string | null>(null)
   const [size, setSize] = useState<{ w: number; h: number } | null>(null)
   const [stats, setStats] = useState({ frames: 0, rects: 0, fps: 0 })
+  const [fitMode, setFitMode] = useState(scaleViewport !== false)
+  const [hasFrame, setHasFrame] = useState(false)
   const [clipboard, setClipboard] = useState<string | null>(null)
   /** 统计上屏节流：每帧 setState 会把整块工具栏重渲染，必须按 ~4Hz 合并 */
   const statsRef = useRef({ frames: 0, rects: 0, lastAt: 0, lastFrames: 0 })
@@ -353,6 +366,7 @@ export function VncViewer({
         setSize({ w: p.framebufferWidth, h: p.framebufferHeight })
       }
       enqueue(p.rects ?? [], p.framebufferWidth, p.framebufferHeight)
+      setHasFrame(true)
       // 首帧兜底：握手很快时 VNC_STATE(ready) 可能在订阅前就发完了
       setState((prev) => (prev === 'ready' ? prev : 'ready'))
     })
@@ -499,16 +513,96 @@ export function VncViewer({
 
   const canvasStyle = useMemo<React.CSSProperties>(() => {
     if (!size) return {}
-    if (clipViewport) return { maxWidth: '100%', maxHeight: '100%' }
-    if (scaleViewport) return { width: '100%', height: 'auto' }
-    return {}
-  }, [size, clipViewport, scaleViewport])
+    if (!fitMode) return { width: size.w, height: size.h }
+    // 宽高两条边同时约束：取更紧的一条边，完整显示不裁剪
+    const fitted = containSize(stage.width, stage.height, size.w, size.h)
+    if (fitted) return { width: fitted.width, height: fitted.height }
+    return { maxWidth: '100%', maxHeight: '100%' }
+  }, [size, fitMode, stage.width, stage.height])
+
+  /* 分辨率协商/动态调整（VNC 需服务端支持 ExtendedDesktopSize/SetDesktopSize） */
+  const lastResizeRef = useRef<{ w: number; h: number } | null>(null)
+  useEffect(() => {
+    lastResizeRef.current = null
+  }, [sessionId])
+
+  useEffect(() => {
+    if (!sessionId || !ready || !hasFrame) return
+    let targetW: number
+    let targetH: number
+    if (displayMode === 'fixed-resolution') {
+      targetW = resolutionWidth ?? 1280
+      targetH = resolutionHeight ?? 800
+    } else {
+      if (stage.width <= 0 || stage.height <= 0) return
+      const dpr = window.devicePixelRatio || 1
+      targetW = Math.round((stage.width * dpr) / 2) * 2
+      targetH = Math.round((stage.height * dpr) / 2) * 2
+    }
+    targetW = Math.max(320, Math.min(8192, targetW))
+    targetH = Math.max(320, Math.min(8192, targetH))
+    if (targetW % 2 !== 0) targetW += 1
+    if (targetH % 2 !== 0) targetH += 1
+    const last = lastResizeRef.current
+    if (last && Math.abs(last.w - targetW) <= 4 && Math.abs(last.h - targetH) <= 4) return
+    let cancelled = false
+    let timer = 0
+    let attempts = 0
+    const request = (): void => {
+      if (cancelled) return
+      void invoke<'vnc', 'sendResize', { sessionId: string; width: number; height: number }, { supported: boolean; width: number; height: number }>(
+        'vnc',
+        'sendResize',
+        { sessionId, width: targetW, height: targetH },
+      )
+        .then((res) => {
+          if (cancelled) return
+          if (res?.supported) {
+            lastResizeRef.current = { w: targetW, h: targetH }
+            return
+          }
+          attempts += 1
+          if (attempts < 8) timer = window.setTimeout(request, 500)
+        })
+        .catch(() => {
+          attempts += 1
+          if (!cancelled && attempts < 8) timer = window.setTimeout(request, 500)
+        })
+    }
+    timer = window.setTimeout(request, displayMode === 'fixed-resolution' ? 0 : 250)
+    return () => {
+      cancelled = true
+      if (timer) window.clearTimeout(timer)
+    }
+  }, [sessionId, ready, hasFrame, displayMode, resolutionWidth, resolutionHeight, stage.width, stage.height])
 
   useSessionClipboardSync({ kind: 'vnc', sessionId, enabled: clipboardShare && !viewOnly, ready })
 
   return (
-    <div className="vnc">
-      <div className="t-toolbar">
+    <div className={`vnc${fullscreen.active ? ' vnc--fullscreen' : ''}`} ref={fullscreen.ref}>
+      {fullscreen.active ? (
+        <div className="vnc-fs-toolbar" role="toolbar" aria-label="全屏工具栏">
+          <Button size="sm" variant="outline" onClick={() => void fullscreen.toggle()}>
+            退出全屏
+          </Button>
+          <span className="vnc-fs-toolbar__title">{title}</span>
+          <Badge tone={ready ? 'ok' : state === 'failed' ? 'danger' : 'accent'}>
+            {STATE_LABEL[state] ?? state}
+          </Badge>
+          <Button size="sm" variant={fitMode ? 'outline' : 'ghost'} onClick={() => setFitMode((v) => !v)}>
+            {fitMode ? '适应窗口' : '原始尺寸'}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => { if (sessionId) void invoke('vnc', 'refresh', { sessionId }).catch(() => undefined) }}>
+            刷新画面
+          </Button>
+          {clipboard !== null ? (
+            <Button size="sm" variant="outline" onClick={() => { void copyText(clipboard).then(() => toast.ok('已复制远端剪贴板内容')) }}>
+              取回剪贴板
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      <div className="t-toolbar vnc-toolbar">
         <Icon name="eye" size={15} />
         <span className="panel-title">{title}</span>
         <Badge tone={ready ? 'ok' : state === 'failed' ? 'danger' : 'accent'}>
@@ -521,6 +615,9 @@ export function VncViewer({
           </span>
         ) : null}
         <div className="t-toolbar__spacer" />
+        <Button size="sm" variant={fitMode ? 'outline' : 'ghost'} onClick={() => setFitMode((v) => !v)} title="在适应窗口和原始尺寸之间切换">
+          {fitMode ? '适应窗口' : '原始尺寸'}
+        </Button>
         {clipboard !== null ? (
           <Button
             size="sm"
@@ -535,6 +632,11 @@ export function VncViewer({
           </Button>
         ) : null}
         <IconButton icon="refresh" label="重新连接" onClick={() => window.location.reload()} />
+        <IconButton
+          icon={fullscreen.active ? 'exit-fullscreen' : 'fullscreen'}
+          label={fullscreen.active ? '退出全屏' : '全屏'}
+          onClick={() => void fullscreen.toggle()}
+        />
       </div>
 
       {state === 'failed' ? (
@@ -543,7 +645,7 @@ export function VncViewer({
         </div>
       ) : null}
 
-      <div className="vnc-stage">
+      <div className="vnc-stage" ref={stage.ref}>
         {/*
           画布尺寸 = 远端帧缓冲尺寸（原尺寸），显示缩放交给 CSS：
           这样 CopyRect / putImageData 的坐标与远端完全一致，不需要到处换算缩放。
@@ -588,7 +690,7 @@ export function VncViewer({
       <div className="term-pane__status">
         <span>{viewOnly ? '只读模式：不会发送任何键鼠事件' : '鼠标键盘已转发（X11 keysym）'}</span>
         <div style={{ flex: 1 }} />
-        <span>缩放 {scaleViewport ? '自适应' : '原始'} · {clipViewport ? '裁剪' : '不裁剪'}</span>
+        <span>缩放 {fitMode ? '自适应（完整显示）' : '原始'} · 不裁剪</span>
       </div>
     </div>
   )

@@ -272,6 +272,11 @@ export interface VncConnection {
   scaleViewport?: boolean
   /** 裁剪视口（窗口小于远端分辨率时裁剪） */
   clipViewport?: boolean
+  /** 显示模式：follow-window 跟随窗口动态调整远端分辨率；fixed-resolution 固定分辨率 */
+  displayMode?: 'follow-window' | 'fixed-resolution'
+  /** 固定分辨率（displayMode=fixed-resolution 时） */
+  width?: number
+  height?: number
   /** 画面清晰度 0..9，推荐 6 */
   qualityLevel?: number
   /** 压缩强度 0..9，推荐 2 */

@@ -32,6 +32,8 @@ import { copyText } from '../../lib/clipboard'
 import { applyRemoteClipboard } from '../../lib/clipboardSync'
 import { useSessionClipboardSync } from '../../lib/sessionClipboard'
 import { pointerToCursor, RdpRenderer } from './render'
+import { containSize, useElementSize } from '../../lib/fit'
+import { useFullscreen } from '../../lib/fullscreen'
 import './rdp.css'
 
 const STATE_LABEL: Record<string, string> = {
@@ -48,6 +50,8 @@ export interface RdpViewProps {
   host: string
   width: number
   height: number
+  /** 显示模式：follow-window 支持协议动态改分辨率；fixed-resolution 固定 */
+  displayMode?: 'follow-window' | 'fixed-resolution'
   /** 是否启用与本地系统剪贴板的自动双向同步（关闭后仍可手动粘贴/取回） */
   clipboardShare: boolean
   /** store 里 tab 的权威连接状态（初始 ready 事件可能早于本组件订阅） */
@@ -69,11 +73,14 @@ export function RdpView({
   host,
   width,
   height,
+  displayMode = 'follow-window',
   clipboardShare,
   storeState,
   errorMessage,
 }: RdpViewProps): React.JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const stage = useElementSize<HTMLDivElement>()
+  const fullscreen = useFullscreen<HTMLDivElement>()
   const rendererRef = useRef<RdpRenderer | null>(null)
   /** 待执行命令队列：事件只入队，rAF 里一次性执行 */
   const queueRef = useRef<RdpFrameMessage['commands']>([])
@@ -88,6 +95,8 @@ export function RdpView({
   const [captureKeys, setCaptureKeys] = useState(true)
   const [scale, setScale] = useState<'fit' | 'actual'>('fit')
   const [focused, setFocused] = useState(false)
+  const lastResizeTargetRef = useRef<{ w: number; h: number } | null>(null)
+  const resizeUnsupportedRef = useRef(false)
 
   const ready = state === 'ready'
   useSessionClipboardSync({ kind: 'rdp', sessionId, enabled: clipboardShare, ready })
@@ -329,14 +338,93 @@ export function RdpView({
   /* ── 样式 ─────────────────────────────────────── */
 
   const canvasStyle = useMemo<React.CSSProperties>(() => {
-    if (scale === 'actual') return { width: size.w, height: size.h, maxWidth: 'none', maxHeight: 'none' }
-    // 与 VNC 默认的 scaleViewport 一致：按容器宽度等比自适应（支持放大/缩小）
-    return { width: '100%', height: 'auto' }
-  }, [scale, size])
+    if (scale === 'actual') return { width: size.w, height: size.h }
+    // 宽高两条边同时约束：取更紧的那条边，完整显示不裁剪
+    const fitted = containSize(stage.width, stage.height, size.w, size.h)
+    if (fitted) return { width: fitted.width, height: fitted.height }
+    return { maxWidth: '100%', maxHeight: '100%' }
+  }, [scale, size, stage.width, stage.height])
+
+  /* 跟随窗口动态改远端分辨率（仅 RDP DisplayControl 支持时） */
+  useEffect(() => {
+    resizeUnsupportedRef.current = false
+    lastResizeTargetRef.current = null
+  }, [sessionId])
+
+  useEffect(() => {
+    if (!sessionId || !ready || displayMode !== 'follow-window') return
+    if (stage.width <= 0 || stage.height <= 0) return
+    if (resizeUnsupportedRef.current) return
+    const dpr = window.devicePixelRatio || 1
+    const targetW = Math.max(320, Math.round((stage.width * dpr) / 2) * 2)
+    const targetH = Math.max(240, Math.round((stage.height * dpr) / 2) * 2)
+    if (targetW > 8192 || targetH > 8192) return
+    const last = lastResizeTargetRef.current
+    if (last && Math.abs(last.w - targetW) <= 8 && Math.abs(last.h - targetH) <= 8) return
+    if (Math.abs(size.w - targetW) <= 8 && Math.abs(size.h - targetH) <= 8) {
+      lastResizeTargetRef.current = { w: targetW, h: targetH }
+      return
+    }
+    let cancelled = false
+    let timer = 0
+    const request = (left: number): void => {
+      if (cancelled) return
+      void invoke<'rdp', 'sendResize', { sessionId: string; width: number; height: number }, { supported: boolean; width: number; height: number }>(
+        'rdp',
+        'sendResize',
+        { sessionId, width: targetW, height: targetH },
+      )
+        .then((res) => {
+          if (cancelled) return
+          if (res?.supported) {
+            lastResizeTargetRef.current = { w: targetW, h: targetH }
+            return
+          }
+          if (left > 0) timer = window.setTimeout(() => request(left - 1), 500)
+          else {
+            resizeUnsupportedRef.current = true
+          }
+        })
+        .catch(() => {
+          if (!cancelled && left > 0) timer = window.setTimeout(() => request(left - 1), 500)
+        })
+    }
+    timer = window.setTimeout(() => request(12), 250)
+    return () => {
+      cancelled = true
+      if (timer) window.clearTimeout(timer)
+    }
+  }, [sessionId, ready, displayMode, stage.width, stage.height, size.w, size.h])
 
   return (
-    <div className="rdp">
-      <div className="t-toolbar">
+    <div className={`rdp${fullscreen.active ? ' rdp--fullscreen' : ''}`} ref={fullscreen.ref}>
+      {fullscreen.active ? (
+        <div className="rdp-fs-toolbar" role="toolbar" aria-label="全屏工具栏">
+          <Button size="sm" variant="outline" onClick={() => void fullscreen.toggle()}>
+            退出全屏
+          </Button>
+          <span className="rdp-fs-toolbar__title">{title}</span>
+          <Badge tone={ready ? 'ok' : state === 'failed' ? 'danger' : 'accent'}>
+            {STATE_LABEL[state] ?? state}
+          </Badge>
+          <Button size="sm" variant="ghost" onClick={() => void sendCad()}>
+            Ctrl+Alt+Del
+          </Button>
+          <Button size="sm" variant={scale === 'fit' ? 'outline' : 'ghost'} onClick={() => setScale((s) => (s === 'fit' ? 'actual' : 'fit'))}>
+            {scale === 'fit' ? '适应窗口' : '原始尺寸'}
+          </Button>
+          <Button size="sm" variant={captureKeys ? 'outline' : 'ghost'} onClick={() => setCaptureKeys((v) => !v)}>
+            键盘捕获
+          </Button>
+          {clipboard !== null ? (
+            <Button size="sm" variant="outline" onClick={() => { void copyText(clipboard).then(() => toast.ok('已复制远端剪贴板内容')) }}>
+              取回剪贴板
+            </Button>
+          ) : null}
+          <IconButton icon="refresh" label="请求远端重画整屏" onClick={() => void (sessionId ? invoke('rdp', 'refresh', { sessionId }).catch(() => undefined) : Promise.resolve())} />
+        </div>
+      ) : null}
+      <div className="t-toolbar rdp-toolbar">
         <Icon name="server" size={15} />
         <span className="panel-title">{title}</span>
         <Badge tone={ready ? 'ok' : state === 'failed' ? 'danger' : 'accent'}>
@@ -388,6 +476,11 @@ export function RdpView({
               : Promise.resolve())
           }
         />
+        <IconButton
+          icon={fullscreen.active ? 'exit-fullscreen' : 'fullscreen'}
+          label={fullscreen.active ? '退出全屏' : '全屏'}
+          onClick={() => void fullscreen.toggle()}
+        />
       </div>
 
       {errorMessage ?? (state === 'failed' ? (message ?? '连接失败') : null) ? (
@@ -396,7 +489,7 @@ export function RdpView({
         </div>
       ) : null}
 
-      <div className="rdp-stage" onMouseDown={() => setFocused(true)}>
+      <div className="rdp-stage" ref={stage.ref} onMouseDown={() => setFocused(true)}>
         <canvas
           ref={canvasRef}
           className={`rdp-canvas${ready ? '' : ' rdp-canvas--hidden'}`}

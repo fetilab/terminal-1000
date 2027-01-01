@@ -46,3 +46,41 @@
   place-items: center;
   background: color-mix(in srgb, var(--t1000-bg-sunken) 92%, transparent);
 }
+
+.vnc--fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: #000;
+}
+
+.vnc--fullscreen .vnc-toolbar {
+  display: none;
+}
+
+.vnc-fs-toolbar {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1001;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 24px);
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--t1000-bg-raised) 92%, transparent);
+  border: 1px solid var(--t1000-border);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.vnc-fs-toolbar__title {
+  font-weight: 600;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

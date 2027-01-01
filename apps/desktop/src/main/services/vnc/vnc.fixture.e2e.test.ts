@@ -205,8 +205,8 @@ describe('VNC 端到端（进程内 RFB 服务端夹具，默认运行）', () =
     expect(fixture.clientInitShared).toEqual([true])
     expect(h.errors).toEqual([])
 
-    // SetEncodings：Raw / CopyRect / Hextile + DesktopSize / LastRect 伪编码
-    expect(fixture.requestedEncodings).toEqual([1, 5, 0, -223, -224])
+    // SetEncodings：Raw / CopyRect / Hextile + DesktopSize / ExtendedDesktopSize / LastRect 伪编码
+    expect(fixture.requestedEncodings).toEqual([1, 5, 0, -223, -308, -224])
     // 首次请求是整屏非增量
     expect(fixture.fbUpdateRequests[0]).toEqual({
       incremental: false,
@@ -341,12 +341,119 @@ describe('VNC 端到端（进程内 RFB 服务端夹具，默认运行）', () =
     const h = connectTo(fixture, { authType: 'none', qualityLevel: 7, compressionLevel: 3 })
     await waitFor(() => fixture.requestedEncodings.length > 0, 'SetEncodings')
 
-    expect(fixture.requestedEncodings).toEqual([1, 5, 0, -25, -253, -223, -224])
+    expect(fixture.requestedEncodings).toEqual([1, 5, 0, -25, -253, -223, -308, -224])
     expect(fixture.encodingLevels).toEqual([
       { encoding: -32, value: 7 },
       { encoding: -256, value: 3 },
     ])
     expect(h.errors).toEqual([])
+  })
+
+  it('ExtendedDesktopSize：成功更新帧缓冲尺寸，失败结果不改尺寸', async () => {
+    const fixture = await RfbServerFixture.start({ width: 64, height: 48, autoRespond: 0 })
+    fixtures.push(fixture)
+
+    const h = connectTo(fixture, { authType: 'none' })
+    await waitFor(() => h.states.some((s) => s.state === 'ready'), 'ready')
+
+    // 成功（result=0）：帧尺寸变为新桌面大小
+    fixture.sendUpdate([
+      {
+        kind: 'extendedDesktopSize',
+        reason: 1,
+        result: 0,
+        width: 1024,
+        height: 768,
+        screens: [{ id: 2, x: 0, y: 0, width: 1024, height: 768, flags: 1 }],
+      },
+    ])
+    await waitFor(() => h.frames.length >= 1, 'EDS 成功帧')
+    expect(h.frames[0]).toMatchObject({ framebufferWidth: 1024, framebufferHeight: 768 })
+    expect(h.frames[0]!.rects).toEqual([])
+
+    // 失败（result!=0）：不更新尺寸，后续帧仍是上一次成功的尺寸
+    fixture.sendUpdate([
+      {
+        kind: 'extendedDesktopSize',
+        reason: 1,
+        result: 3,
+        width: 640,
+        height: 480,
+      },
+    ])
+    await waitFor(() => h.frames.length >= 2, 'EDS 失败帧')
+    expect(h.frames[1]).toMatchObject({ framebufferWidth: 1024, framebufferHeight: 768 })
+    expect(h.errors).toEqual([])
+  })
+
+  it('sendResize：观测到 EDS 后发出 SetDesktopSize(251)，未支持时返回 supported:false', async () => {
+    const fixture = await RfbServerFixture.start({ width: 64, height: 48, autoRespond: 0 })
+    fixtures.push(fixture)
+
+    const h = connectTo(fixture, { authType: 'none' })
+    await waitFor(() => h.states.some((s) => s.state === 'ready'), 'ready')
+
+    // 服务端还没发 -308：如实返回不支持，且不上线 251
+    expect(h.manager.sendResize(h.sessionId, 1024, 768)).toEqual({
+      supported: false,
+      width: 64,
+      height: 48,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(fixture.desktopSizeRequests).toEqual([])
+
+    // 服务端下发 EDS 布局（primary id=3）→ 客户端标记支持
+    fixture.sendUpdate([
+      {
+        kind: 'extendedDesktopSize',
+        reason: 0,
+        result: 0,
+        width: 64,
+        height: 48,
+        screens: [{ id: 3, x: 0, y: 0, width: 64, height: 48, flags: 1 }],
+      },
+    ])
+    await waitFor(() => h.frames.length >= 1, 'EDS 布局帧')
+
+    expect(h.manager.sendResize(h.sessionId, 1024, 768)).toEqual({
+      supported: true,
+      width: 1024,
+      height: 768,
+    })
+    await waitFor(() => fixture.desktopSizeRequests.length >= 1, 'SetDesktopSize')
+    expect(fixture.desktopSizeRequests[0]).toEqual({
+      width: 1024,
+      height: 768,
+      screens: [{ id: 3, x: 0, y: 0, width: 1024, height: 768, flags: 0 }],
+    })
+    expect(h.errors).toEqual([])
+  })
+
+  it('sendResize：viewOnly 会话即使支持 EDS 也不发 SetDesktopSize', async () => {
+    const fixture = await RfbServerFixture.start({ width: 64, height: 48, autoRespond: 0 })
+    fixtures.push(fixture)
+
+    const h = connectTo(fixture, { authType: 'none', viewOnly: true })
+    await waitFor(() => h.states.some((s) => s.state === 'ready'), 'ready')
+    fixture.sendUpdate([
+      {
+        kind: 'extendedDesktopSize',
+        reason: 0,
+        result: 0,
+        width: 64,
+        height: 48,
+        screens: [{ id: 0, x: 0, y: 0, width: 64, height: 48, flags: 1 }],
+      },
+    ])
+    await waitFor(() => h.frames.length >= 1, 'EDS 布局帧')
+
+    expect(h.manager.sendResize(h.sessionId, 1024, 768)).toEqual({
+      supported: false,
+      width: 64,
+      height: 48,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(fixture.desktopSizeRequests).toEqual([])
   })
 
   it('剪贴板双向：ServerCutText → clipboard 事件；ClientCutText → 服务端按 UTF-8 长度收全', async () => {

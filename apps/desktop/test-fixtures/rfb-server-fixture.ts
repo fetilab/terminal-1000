@@ -40,6 +40,7 @@ const ENC_RAW = 0
 const ENC_COPY_RECT = 1
 const ENC_DESKTOP_SIZE = -223
 const ENC_LAST_RECT = -224
+const ENC_EXTENDED_DESKTOP_SIZE = -308
 /** TigerVNC 档位伪编码基址：QualityLevel0..9=-32..-23，CompressLevel0..9=-256..-247 */
 const ENC_QUALITY_LEVEL = -32
 const ENC_COMPRESS_LEVEL = -256
@@ -50,6 +51,7 @@ const CLIENT_FB_UPDATE_REQUEST = 3
 const CLIENT_KEY_EVENT = 4
 const CLIENT_POINTER_EVENT = 5
 const CLIENT_CUT_TEXT = 6
+const CLIENT_SET_DESKTOP_SIZE = 251
 
 const SERVER_FB_UPDATE = 0
 const SERVER_BELL = 2
@@ -169,6 +171,26 @@ export type FixtureRect =
   | { kind: 'raw'; x: number; y: number; width: number; height: number; color: FixtureColor }
   | { kind: 'copyRect'; x: number; y: number; width: number; height: number; srcX: number; srcY: number }
   | { kind: 'desktopSize'; width: number; height: number }
+  | {
+      kind: 'extendedDesktopSize'
+      width: number
+      height: number
+      /** 0 = 客户端请求引起；1 = 服务端主动改变（按 TigerVNC 扩展约定） */
+      reason?: number
+      /** 0 = 成功；非 0 = 拒绝/失败原因码 */
+      result?: number
+      screens?: FixtureScreen[]
+    }
+
+export interface FixtureScreen {
+  id: number
+  x: number
+  y: number
+  width: number
+  height: number
+  /** 位 0 = primary screen */
+  flags: number
+}
 
 export interface FixtureOptions {
   width?: number
@@ -224,6 +246,8 @@ export class RfbServerFixture {
   requestedEncodings: number[] = []
   /** QualityLevel / CompressLevel 伪编码携带的参数 */
   encodingLevels: Array<{ encoding: number; value: number }> = []
+  /** 客户端发来的 SetDesktopSize（type 251）请求 */
+  desktopSizeRequests: Array<{ width: number; height: number; screens: FixtureScreen[] }> = []
   pixelFormatRequests: FixturePixelFormat[] = []
   fbUpdateRequests: FixtureFbUpdateRequest[] = []
   pointerEvents: Array<{ buttonMask: number; x: number; y: number }> = []
@@ -509,6 +533,32 @@ export class RfbServerFixture {
       return 8 + length
     }
 
+    if (type === CLIENT_SET_DESKTOP_SIZE) {
+      // 固定头 8 字节（type/pad/width/height/screens/pad）+ 每屏 16 字节
+      if (buf.length < 8) return 0
+      const count = buf.readUInt8(6)
+      const total = 8 + count * 16
+      if (buf.length < total) return 0
+      const screens: FixtureScreen[] = []
+      for (let i = 0; i < count; i += 1) {
+        const off = 8 + i * 16
+        screens.push({
+          id: buf.readUInt32BE(off),
+          x: buf.readUInt16BE(off + 4),
+          y: buf.readUInt16BE(off + 6),
+          width: buf.readUInt16BE(off + 8),
+          height: buf.readUInt16BE(off + 10),
+          flags: buf.readUInt32BE(off + 12),
+        })
+      }
+      this.desktopSizeRequests.push({
+        width: buf.readUInt16BE(2),
+        height: buf.readUInt16BE(4),
+        screens,
+      })
+      return total
+    }
+
     throw new Error(`夹具收到未知客户端消息类型: ${type}`)
   }
 
@@ -548,6 +598,32 @@ export class RfbServerFixture {
         head.writeUInt16BE(0, 6)
         head.writeInt32BE(ENC_DESKTOP_SIZE, 8)
         parts.push(head)
+        continue
+      }
+      if (rect.kind === 'extendedDesktopSize') {
+        head.writeUInt16BE(rect.reason ?? 0, 0)
+        head.writeUInt16BE(rect.result ?? 0, 2)
+        head.writeUInt16BE(rect.width, 4)
+        head.writeUInt16BE(rect.height, 6)
+        head.writeInt32BE(ENC_EXTENDED_DESKTOP_SIZE, 8)
+        const screens: FixtureScreen[] =
+          rect.screens ?? [
+            { id: 0, x: 0, y: 0, width: rect.width, height: rect.height, flags: 1 },
+          ]
+        // 规范：U8 number-of-screens + 3 字节 padding + N × 16 字节 SCREEN
+        const body = Buffer.alloc(4 + screens.length * 16)
+        body.writeUInt8(screens.length, 0)
+        for (let i = 0; i < screens.length; i += 1) {
+          const s = screens[i]!
+          const off = 4 + i * 16
+          body.writeUInt32BE(s.id, off)
+          body.writeUInt16BE(s.x, off + 4)
+          body.writeUInt16BE(s.y, off + 6)
+          body.writeUInt16BE(s.width, off + 8)
+          body.writeUInt16BE(s.height, off + 10)
+          body.writeUInt32BE(s.flags, off + 12)
+        }
+        parts.push(head, body)
         continue
       }
       head.writeUInt16BE(rect.x, 0)

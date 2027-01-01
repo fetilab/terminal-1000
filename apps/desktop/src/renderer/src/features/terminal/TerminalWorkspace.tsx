@@ -485,6 +485,9 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
                       clipboardShare={(conn as VncConnection | undefined)?.clipboardShare !== false}
                       scaleViewport={(conn as VncConnection | undefined)?.scaleViewport === true}
                       clipViewport={(conn as VncConnection | undefined)?.clipViewport === true}
+                      displayMode={(conn as VncConnection | undefined)?.displayMode ?? 'follow-window'}
+                      resolutionWidth={(conn as VncConnection | undefined)?.width}
+                      resolutionHeight={(conn as VncConnection | undefined)?.height}
                     />
                   ) : tab.kind === 'rdp' ? (
                     <RdpView
@@ -493,6 +496,7 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
                       host={(conn as RdpConnection | undefined)?.host ?? ''}
                       width={(conn as RdpConnection | undefined)?.width ?? 1280}
                       height={(conn as RdpConnection | undefined)?.height ?? 800}
+                      displayMode={(conn as RdpConnection | undefined)?.displayMode ?? 'follow-window'}
                       clipboardShare={(conn as RdpConnection | undefined)?.clipboardShare !== false}
                       storeState={tab.state === 'idle' ? undefined : tab.state}
                       {...(tab.message === undefined ? {} : { errorMessage: tab.message })}

@@ -52,6 +52,12 @@ export const ENCODING_HEXTILE = 5
 /** 伪编码（负数用 int32 表示） */
 export const PSEUDO_ENCODING_DESKTOP_SIZE = -223
 export const PSEUDO_ENCODING_LAST_RECT = -224
+/**
+ * ExtendedDesktopSize（TigerVNC / RFC 扩展）：服务端通过一个伪矩形通告当前多屏布局，
+ * 也用来回应客户端的 SetDesktopSize 请求。与旧的 DesktopSize(-223) 不同，它把
+ * rect.x 当作 reason、rect.y 当作 result，并携带每块屏幕的布局（含 primary screen id）。
+ */
+export const PSEUDO_ENCODING_EXTENDED_DESKTOP_SIZE = -308
 /** TigerVNC 伪编码：档位 0..9 直接用编码号表示，没有额外参数。
  *  CompressLevel0..9 = -256..-247；QualityLevel0..9 = -32..-23 */
 export const PSEUDO_ENCODING_COMPRESS_LEVEL = -256
@@ -64,6 +70,8 @@ export const CLIENT_FB_UPDATE_REQUEST = 3
 export const CLIENT_KEY_EVENT = 4
 export const CLIENT_POINTER_EVENT = 5
 export const CLIENT_CUT_TEXT = 6
+/** SetDesktopSize：客户端请求服务端改变桌面尺寸（ExtendedDesktopSize 配套消息） */
+export const CLIENT_SET_DESKTOP_SIZE = 251
 
 /** 服务端 → 客户端 消息类型 */
 export const SERVER_FB_UPDATE = 0
@@ -471,12 +479,32 @@ export interface RfbRect {
   copyFrom?: { x: number; y: number }
 }
 
+/** ExtendedDesktopSize 伪矩形里的一块屏幕（16 字节） */
+export interface RfbScreenLayout {
+  id: number
+  x: number
+  y: number
+  width: number
+  height: number
+  /** 位 0 = primary screen（其余位保留） */
+  flags: number
+}
+
 export type RfbEvent =
   | { type: 'version'; serverVersion: string; clientVersion: string }
   | { type: 'security'; securityType: number; fromList: boolean }
   | { type: 'securityResult'; ok: boolean; reason?: string }
   | { type: 'serverInit'; screen: RfbScreen }
-  | { type: 'desktopSize'; width: number; height: number }
+  | {
+      type: 'desktopSize'
+      width: number
+      height: number
+      /** ExtendedDesktopSize 的 reason（x）；旧 DesktopSize(-223) 事件没有该字段 */
+      reason?: number
+      /** ExtendedDesktopSize 的 result（y）；0 = 成功 */
+      result?: number
+      screens?: RfbScreenLayout[]
+    }
   | {
       type: 'frame'
       rects: RfbRect[]
@@ -600,6 +628,14 @@ export class RfbProtocol {
   private securityType = 0
   private screen: RfbScreen | null = null
   private format: RfbPixelFormat = PREFERRED_PIXEL_FORMAT
+  /** 是否已从服务端收到过 ExtendedDesktopSize(-308) 伪矩形 */
+  private extendedDesktopSizeSupported = false
+  /** 主屏 id（服务端布局里 flags bit0 的屏幕；默认 0） */
+  private primaryScreenIdValue = 0
+  /** 最近一次 EDS 布局（result==0 时更新） */
+  private screenLayouts: RfbScreenLayout[] = []
+  /** 最近一次 EDS 的 result（0=成功；失败时保留错误码；从未收到为 null） */
+  private lastDesktopSizeResultValue: number | null = null
 
   constructor(private readonly options: RfbProtocolOptions = {}) {}
 
@@ -609,6 +645,24 @@ export class RfbProtocol {
 
   get screenInfo(): RfbScreen | null {
     return this.screen
+  }
+
+  /** 服务端是否支持 ExtendedDesktopSize（观测到 -308 伪矩形后才为 true） */
+  get supportsExtendedDesktopSize(): boolean {
+    return this.extendedDesktopSizeSupported
+  }
+
+  /** 服务端主屏 id（默认 0）；SetDesktopSize 单屏布局会使用它 */
+  get primaryScreenId(): number {
+    return this.primaryScreenIdValue
+  }
+
+  get screenLayout(): readonly RfbScreenLayout[] {
+    return this.screenLayouts
+  }
+
+  get lastDesktopSizeResult(): number | null {
+    return this.lastDesktopSizeResultValue
   }
 
   /** 当前生效的像素格式（ServerInit 之后就是服务端给的那个） */
@@ -702,6 +756,45 @@ export class RfbProtocol {
     buf.writeUInt16BE(width, 6)
     buf.writeUInt16BE(height, 8)
     this.outbox.push(buf)
+  }
+
+  /**
+   * 请求服务端改变桌面分辨率（SetDesktopSize，24 字节单屏布局）。
+   *
+   * 只有 ready 且确实观测到服务端支持 ExtendedDesktopSize 时才允许 —— 对不支持
+   * 的服务端发 251 是协议违规（对方会把它当未知消息直接断开）。
+   * 真正的尺寸变化是异步的：服务端随后会在 FramebufferUpdate 里回一个 EDS 伪矩形
+   * （result==0），那时 `screen` 才更新并发出 `desktopSize` 事件。
+   */
+  requestDesktopSize(width: number, height: number): boolean {
+    if (this.phase !== 'ready') return false
+    if (!this.extendedDesktopSizeSupported) return false
+    if (
+      !Number.isInteger(width) ||
+      !Number.isInteger(height) ||
+      width < 1 ||
+      height < 1 ||
+      width > 0xffff ||
+      height > 0xffff
+    ) {
+      return false
+    }
+    const buf = Buffer.alloc(24)
+    buf.writeUInt8(CLIENT_SET_DESKTOP_SIZE, 0)
+    buf.writeUInt8(0, 1) // pad
+    buf.writeUInt16BE(width, 2)
+    buf.writeUInt16BE(height, 4)
+    buf.writeUInt8(1, 6) // number-of-screens = 1
+    buf.writeUInt8(0, 7) // pad
+    // Screen: 16 字节
+    buf.writeUInt32BE(this.primaryScreenIdValue >>> 0, 8)
+    buf.writeUInt16BE(0, 12) // x-position
+    buf.writeUInt16BE(0, 14) // y-position
+    buf.writeUInt16BE(width, 16)
+    buf.writeUInt16BE(height, 18)
+    buf.writeUInt32BE(0, 20) // flags
+    this.outbox.push(buf)
+    return true
   }
 
   /** 鼠标事件：buttonMask 位 0..7 = 左/中/右/滚上/滚下/…，坐标是远端像素坐标 */
@@ -1022,6 +1115,49 @@ export class RfbProtocol {
         events.push({ type: 'desktopSize', width, height })
         continue
       }
+      if (encoding === PSEUDO_ENCODING_EXTENDED_DESKTOP_SIZE) {
+        if (!this.screen) {
+          events.push({ type: 'error', message: '在 ServerInit 之前收到 ExtendedDesktopSize' })
+          this.phase = 'closed'
+          return 'ok'
+        }
+        // EDS 伪矩形后面还有变长负载：u8 screens + 3 字节 padding + N × 16 字节 Screen。
+        // 注意不是 1+1：rfbproto 明写 "U8 number-of-screens / 3 padding"，
+        // 真实 TigerVNC 抓包也证实是 4 字节头（如 01 00 00 00）。
+        // 必须整块读全后才提交状态/发事件，否则半截包会被误解析，且重试时会重复触发。
+        if (!reader.need(4)) return RfbProtocol.incomplete()
+        const screenCount = reader.u8()
+        reader.skip(3) // padding
+        if (!reader.need(screenCount * 16)) return RfbProtocol.incomplete()
+        const screens: RfbScreenLayout[] = []
+        for (let s = 0; s < screenCount; s += 1) {
+          screens.push({
+            id: reader.u32(),
+            x: reader.u16(),
+            y: reader.u16(),
+            width: reader.u16(),
+            height: reader.u16(),
+            flags: reader.u32(),
+          })
+        }
+        const reason = x
+        const result = y
+        this.extendedDesktopSizeSupported = true
+        this.lastDesktopSizeResultValue = result
+        if (result === 0) {
+          this.screenLayouts = screens
+          // rfbproto 里 flags 目前是保留字段（TigerVNC 实测为 0），primary 只能按
+          // 「显式 bit0 标记 > 位于原点的屏幕 > 第一块屏幕」推断；没有屏幕时回默认 0。
+          const primary =
+            screens.find((sc) => (sc.flags & 1) !== 0) ??
+            screens.find((sc) => sc.x === 0 && sc.y === 0) ??
+            screens[0]
+          this.primaryScreenIdValue = primary?.id ?? 0
+          this.screen = { ...this.screen, width, height }
+          events.push({ type: 'desktopSize', width, height, reason, result, screens })
+        }
+        continue
+      }
       if (encoding === PSEUDO_ENCODING_LAST_RECT) {
         // 提前结束矩形列表：这是"矩形数未知"时唯一的结束标志（TightVNC/TigerVNC 扩展）
         sawLastRect = true
@@ -1150,6 +1286,8 @@ export class RfbProtocol {
     }
     // 让服务端把「尺寸变化」与「矩形列表结束」也告诉我们
     items.push(pseudoEncoding(PSEUDO_ENCODING_DESKTOP_SIZE))
+    // 同时广告 ExtendedDesktopSize：拿到服务端支持的信号后才能发 SetDesktopSize 改分辨率
+    items.push(pseudoEncoding(PSEUDO_ENCODING_EXTENDED_DESKTOP_SIZE))
     items.push(pseudoEncoding(PSEUDO_ENCODING_LAST_RECT))
 
     const count = items.length

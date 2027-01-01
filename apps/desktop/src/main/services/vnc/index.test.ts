@@ -8,11 +8,14 @@
  * viewOnly 门控、握手超时、断开清理 —— 协议细节在 rfb.test.ts。
  */
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { ConnectionState, VncConnection } from '@t1000/shared'
 import { AppError } from '../../errors'
+import type { IpcContext } from '../../ipc/router'
 import {
   VncManager,
+  setVncManagerForTests,
+  vncHandlers,
   type RfbSocket,
   type VncEventSink,
   type VncFrame,
@@ -188,6 +191,46 @@ function rawFrame(x: number, y: number, w: number, h: number, pixels: Buffer): B
   header.writeUInt16BE(h, 10)
   header.writeInt32BE(0, 12) // Raw
   return Buffer.concat([header, pixels])
+}
+
+interface TestScreen {
+  id: number
+  x: number
+  y: number
+  width: number
+  height: number
+  flags: number
+}
+
+/** 服务端 FramebufferUpdate，含一个 ExtendedDesktopSize(-308) 伪矩形 */
+function edsUpdate(
+  reason: number,
+  result: number,
+  width: number,
+  height: number,
+  screens: TestScreen[],
+): Buffer {
+  const buf = Buffer.alloc(20 + screens.length * 16)
+  buf.writeUInt8(0, 0) // FramebufferUpdate
+  buf.writeUInt16BE(1, 2) // 1 rect
+  buf.writeUInt16BE(reason, 4)
+  buf.writeUInt16BE(result, 6)
+  buf.writeUInt16BE(width, 8)
+  buf.writeUInt16BE(height, 10)
+  buf.writeInt32BE(-308, 12)
+  buf.writeUInt8(screens.length, 16)
+  // 17..19 是规范里的 3 字节 padding
+  for (let i = 0; i < screens.length; i += 1) {
+    const s = screens[i]!
+    const off = 20 + i * 16
+    buf.writeUInt32BE(s.id, off)
+    buf.writeUInt16BE(s.x, off + 4)
+    buf.writeUInt16BE(s.y, off + 6)
+    buf.writeUInt16BE(s.width, off + 8)
+    buf.writeUInt16BE(s.height, off + 10)
+    buf.writeUInt32BE(s.flags, off + 12)
+  }
+  return buf
 }
 
 /** 走完「None 认证」握手 */
@@ -535,6 +578,148 @@ describe('VncManager：帧与输入', () => {
       if (written.subarray(i, i + req.length).equals(req)) count += 1
     }
     expect(count).toBeGreaterThanOrEqual(2)
+  })
+
+  it('refresh：未知 sessionId 返回 failed（不抛错）', () => {
+    const { manager } = setup()
+    expect(manager.refresh('missing')).toMatchObject({ state: 'failed' })
+  })
+
+  it('sendResize：未 ready 时返回 supported:false 且保持当前尺寸（不写 socket）', () => {
+    const { manager, sockets, connection } = setup()
+    const { sessionId } = manager.connect(connection)
+    const socket = sockets[0] as FakeSocket
+    expect(manager.sendResize(sessionId, 1024, 768)).toEqual({
+      supported: false,
+      width: 0,
+      height: 0,
+    })
+    expect(socket.written).toHaveLength(0)
+  })
+
+  it('sendResize：ready 但未观测到 EDS 时返回 supported:false 且保持当前尺寸', () => {
+    const { manager, sockets, connection } = setup()
+    const { sessionId } = manager.connect(connection)
+    const socket = sockets[0] as FakeSocket
+    driveHandshake(socket) // 640x480，未下发 -308
+    socket.written.length = 0
+
+    expect(manager.sendResize(sessionId, 1024, 768)).toEqual({
+      supported: false,
+      width: 640,
+      height: 480,
+    })
+    expect(socket.written).toHaveLength(0)
+  })
+
+  it('sendResize：viewOnly 时拒绝（即使 EDS 已支持），不改变远端尺寸也不写 socket', () => {
+    const { manager, sockets, connection } = setup({ viewOnly: true })
+    const { sessionId } = manager.connect(connection)
+    const socket = sockets[0] as FakeSocket
+    driveHandshake(socket)
+
+    socket.emit(
+      'data',
+      edsUpdate(1, 0, 800, 600, [{ id: 0, x: 0, y: 0, width: 800, height: 600, flags: 1 }]),
+    )
+    socket.written.length = 0
+
+    expect(manager.sendResize(sessionId, 1024, 768)).toEqual({
+      supported: false,
+      width: 800,
+      height: 600,
+    })
+    expect(socket.written).toHaveLength(0)
+  })
+
+  it('sendResize：ready 且已观测到 EDS 时写出精确 24 字节 SetDesktopSize 并返回 supported:true', () => {
+    const { manager, sockets, connection } = setup()
+    const { sessionId } = manager.connect(connection)
+    const socket = sockets[0] as FakeSocket
+    driveHandshake(socket)
+
+    socket.emit(
+      'data',
+      edsUpdate(1, 0, 1024, 768, [
+        { id: 5, x: 0, y: 0, width: 1024, height: 768, flags: 1 }, // primary id=5
+      ]),
+    )
+    expect(socket.allWritten().includes(Buffer.from([3]))).toBe(true) // 增量刷新
+    socket.written.length = 0
+
+    expect(manager.sendResize(sessionId, 1280, 800)).toEqual({
+      supported: true,
+      width: 1280,
+      height: 800,
+    })
+    const written = socket.allWritten()
+    expect(written).toHaveLength(24)
+    expect(written).toEqual(
+      Buffer.from(
+        [
+          'fb', // type = 251
+          '00',
+          '05', '00', // 1280
+          '03', '20', // 800
+          '01', '00', // 1 screen + pad
+          '00', '00', '00', '05', // screen id = primary(5)
+          '00', '00', '00', '00', // x, y
+          '05', '00', '03', '20', // screen width/height
+          '00', '00', '00', '00', // flags
+        ].join(''),
+        'hex',
+      ),
+    )
+  })
+
+  it('sendResize：宽高超出 320..8192 时抛 BAD_REQUEST', () => {
+    const { manager, sockets, connection } = setup()
+    const { sessionId } = manager.connect(connection)
+    driveHandshake(sockets[0] as FakeSocket)
+    for (const [w, h] of [
+      [319, 768],
+      [1024, 8193],
+      [0, 0],
+    ] as const) {
+      try {
+        manager.sendResize(sessionId, w, h)
+        throw new Error('应当抛错')
+      } catch (err) {
+        expect(err).toBeInstanceOf(AppError)
+        expect((err as AppError).code).toBe('BAD_REQUEST')
+      }
+    }
+  })
+
+  it('sendResize handler：校验 payload 并转发到 manager', () => {
+    const fakeManager = {
+      sendResize: vi.fn((sessionId: string, width: number, height: number) => ({
+        supported: true,
+        width,
+        height,
+      })),
+    } as unknown as VncManager
+    setVncManagerForTests(fakeManager)
+    try {
+      const res = vncHandlers.sendResize!(
+        { sessionId: 's1', width: 1024, height: 768 },
+        {} as IpcContext,
+      )
+      expect(res).toEqual({ supported: true, width: 1024, height: 768 })
+      expect(
+        (fakeManager as unknown as { sendResize: ReturnType<typeof vi.fn> }).sendResize,
+      ).toHaveBeenCalledWith('s1', 1024, 768)
+
+      // 超范围入参在进入 manager 前就被 schema 拒绝
+      expect(() =>
+        vncHandlers.sendResize!(
+          { sessionId: 's1', width: 200, height: 768 },
+          {} as IpcContext,
+        ),
+      ).toThrow()
+    } finally {
+      setVncManagerForTests(null)
+    }
   })
 
   it('shutdown 关闭全部会话', () => {

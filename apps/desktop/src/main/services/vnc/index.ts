@@ -93,6 +93,10 @@ export const systemVncTimer: VncTimer = {
 /** 握手（版本 → 安全类型 → ServerInit）超时 */
 export const VNC_HANDSHAKE_TIMEOUT_MS = 15_000
 
+/** 允许请求的桌面分辨率范围（与 RDP 的 200..8192 类似的边界；VNC 侧取 320..8192） */
+export const VNC_DESKTOP_SIZE_MIN = 320
+export const VNC_DESKTOP_SIZE_MAX = 8192
+
 export interface VncManagerOptions {
   sink: VncEventSink
   createSocket?: VncSocketFactory
@@ -285,6 +289,51 @@ export class VncManager {
     }
     session.refreshPending = true
     return { state: session.state }
+  }
+
+  /**
+   * 请求远端改变桌面分辨率（ExtendedDesktopSize + SetDesktopSize）。
+   *
+   * 只有同时满足「非 viewOnly」「会话 ready」「已观测到服务端支持 EDS」才发 251 消息；
+   * 任何一项不满足都如实返回 supported:false 且 width/height 保持当前画面尺寸，
+   * 不假装成功（否则用户会盯着一个没变的桌面）。
+   * 服务端接受后尺寸变化是异步的，随后会以 EDS 伪矩形 + 下一帧的新尺寸回来。
+   */
+  sendResize(
+    sessionId: string,
+    width: number,
+    height: number,
+  ): { supported: boolean; width: number; height: number } {
+    const session = this.require(sessionId)
+    if (
+      !Number.isInteger(width) ||
+      !Number.isInteger(height) ||
+      width < VNC_DESKTOP_SIZE_MIN ||
+      width > VNC_DESKTOP_SIZE_MAX ||
+      height < VNC_DESKTOP_SIZE_MIN ||
+      height > VNC_DESKTOP_SIZE_MAX
+    ) {
+      throw AppError.badRequest(
+        `分辨率必须在 ${VNC_DESKTOP_SIZE_MIN}..${VNC_DESKTOP_SIZE_MAX} 之间: ${width}x${height}`,
+      )
+    }
+    const screen = session.protocol.screenInfo
+    const currentWidth = screen?.width ?? 0
+    const currentHeight = screen?.height ?? 0
+    if (session.connection.viewOnly === true) {
+      return { supported: false, width: currentWidth, height: currentHeight }
+    }
+    if (session.state !== 'ready') {
+      return { supported: false, width: currentWidth, height: currentHeight }
+    }
+    if (!session.protocol.supportsExtendedDesktopSize) {
+      return { supported: false, width: currentWidth, height: currentHeight }
+    }
+    if (!session.protocol.requestDesktopSize(width, height)) {
+      return { supported: false, width: currentWidth, height: currentHeight }
+    }
+    this.flush(session)
+    return { supported: true, width, height }
   }
 
   shutdown(): void {
@@ -500,6 +549,12 @@ const clipboardSchema = z.object({
   text: z.string().max(8 * 1024 * 1024),
 })
 
+const resizeSchema = z.object({
+  sessionId: z.string().min(1),
+  width: z.number().int().min(VNC_DESKTOP_SIZE_MIN).max(VNC_DESKTOP_SIZE_MAX),
+  height: z.number().int().min(VNC_DESKTOP_SIZE_MIN).max(VNC_DESKTOP_SIZE_MAX),
+})
+
 /**
  * 生产事件出口：接到 ctx.emit。
  *
@@ -589,6 +644,11 @@ export const vncHandlers: Record<string, IpcHandler> = {
   sendClipboard: (payload, ctx) => {
     const { sessionId, text } = parseInput(clipboardSchema, payload)
     return getManager(ctx).sendClipboard(sessionId, text)
+  },
+
+  sendResize: (payload, ctx) => {
+    const { sessionId, width, height } = parseInput(resizeSchema, payload)
+    return getManager(ctx).sendResize(sessionId, width, height)
   },
 
   refresh: (payload, ctx) => {

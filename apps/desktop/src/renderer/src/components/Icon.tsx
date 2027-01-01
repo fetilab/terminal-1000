@@ -82,12 +82,24 @@ export type IconName =
   | 'palette'
   | 'image'
   | 'video'
+  | 'fullscreen'
+  | 'exit-fullscreen'
 
 const S = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round' } as const
 const F = { fill: 'currentColor', stroke: 'none' } as const
 
 const GLYPHS: Record<IconName, JSX.Element> = {
   // ── 导航 ────────────────────────────────────────────
+  fullscreen: (
+    <>
+      <path {...S} d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" />
+    </>
+  ),
+  'exit-fullscreen': (
+    <>
+      <path {...S} d="M9 4v5H4M15 4v5h5M20 15h-5v5M4 15h5v5" />
+    </>
+  ),
   connections: (
     <>
       <path {...S} d="M10.2 13.8a3.6 3.6 0 0 0 5.1 0l3-3a3.6 3.6 0 0 0-5.1-5.1l-1.1 1.1" />

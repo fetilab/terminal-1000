@@ -14,12 +14,16 @@ import {
   CLIENT_FB_UPDATE_REQUEST,
   CLIENT_KEY_EVENT,
   CLIENT_POINTER_EVENT,
+  CLIENT_SET_DESKTOP_SIZE,
   CLIENT_SET_ENCODINGS,
   CLIENT_SET_PIXEL_FORMAT,
   ENCODING_COPY_RECT,
+  ENCODING_HEXTILE,
   ENCODING_RAW,
   PREFERRED_PIXEL_FORMAT,
   PSEUDO_ENCODING_COMPRESS_LEVEL,
+  PSEUDO_ENCODING_DESKTOP_SIZE,
+  PSEUDO_ENCODING_EXTENDED_DESKTOP_SIZE,
   PSEUDO_ENCODING_QUALITY_LEVEL,
   RFB_VERSION_3_8,
   RfbByteReader,
@@ -111,6 +115,42 @@ function rectHeader(x: number, y: number, w: number, h: number, encoding: number
   buf.writeInt32BE(encoding, 8)
   return buf
 }
+
+interface TestScreen {
+  id: number
+  x: number
+  y: number
+  width: number
+  height: number
+  flags: number
+}
+
+/** ExtendedDesktopSize 伪矩形：rect.x=reason、rect.y=result、width/height=新帧缓冲尺寸 + 屏幕布局 */
+function edsRect(
+  reason: number,
+  result: number,
+  width: number,
+  height: number,
+  screens: TestScreen[],
+): Buffer {
+  const head = rectHeader(reason, result, width, height, PSEUDO_ENCODING_EXTENDED_DESKTOP_SIZE)
+  // 规范：U8 number-of-screens + 3 字节 padding，随后 N × 16 字节 SCREEN
+  const body = Buffer.alloc(4 + screens.length * 16)
+  body.writeUInt8(screens.length, 0)
+  for (let i = 0; i < screens.length; i += 1) {
+    const s = screens[i]!
+    const off = 4 + i * 16
+    body.writeUInt32BE(s.id, off)
+    body.writeUInt16BE(s.x, off + 4)
+    body.writeUInt16BE(s.y, off + 6)
+    body.writeUInt16BE(s.width, off + 8)
+    body.writeUInt16BE(s.height, off + 10)
+    body.writeUInt32BE(s.flags, off + 12)
+  }
+  return Buffer.concat([head, body])
+}
+
+const PRIMARY_SCREEN: TestScreen = { id: 0, x: 0, y: 0, width: 1024, height: 768, flags: 1 }
 
 /** 32bpp 小端 BGRA 像素 */
 const bgra = (r: number, g: number, b: number): Buffer => Buffer.from([b, g, r, 0])
@@ -450,15 +490,33 @@ describe('ServerInit 与像素格式', () => {
     // 服务端格式 == 首选格式 → 不发 SetPixelFormat
     expect(out.readUInt8(0)).toBe(CLIENT_SET_ENCODINGS)
 
-    // 3 个真实编码 + Quality/Compress + DesktopSize/LastRect = 7 项 × 4 字节
-    expect(out.length).toBe(4 + 7 * 4 + 10)
-    const setEncodings = out.subarray(0, 4 + 7 * 4)
+    // 3 个真实编码 + Quality/Compress + DesktopSize/ExtendedDesktopSize/LastRect = 8 项 × 4 字节
+    expect(out.length).toBe(4 + 8 * 4 + 10)
+    const setEncodings = out.subarray(0, 4 + 8 * 4)
     const parsed = parseSetEncodings(setEncodings)
     expect(parsed.encodings).toContain(ENCODING_COPY_RECT)
     expect(parsed.encodings).toContain(ENCODING_RAW)
+    expect(parsed.encodings).toContain(PSEUDO_ENCODING_EXTENDED_DESKTOP_SIZE)
     // TigerVNC 用编码号区间表示档位（不是带参伪编码）
     expect(parsed.encodings).toContain(PSEUDO_ENCODING_QUALITY_LEVEL + 6) // -26
     expect(parsed.encodings).toContain(PSEUDO_ENCODING_COMPRESS_LEVEL + 2) // -254
+
+    // 精确报文：type=2 + pad + count + 逐项 int32（含 -308 ExtendedDesktopSize）
+    const expectedEncodings = [
+      ENCODING_COPY_RECT,
+      ENCODING_HEXTILE,
+      ENCODING_RAW,
+      PSEUDO_ENCODING_QUALITY_LEVEL + 6,
+      PSEUDO_ENCODING_COMPRESS_LEVEL + 2,
+      PSEUDO_ENCODING_DESKTOP_SIZE,
+      PSEUDO_ENCODING_EXTENDED_DESKTOP_SIZE,
+      PSEUDO_ENCODING_LAST_RECT,
+    ]
+    const expectedSetEncodings = Buffer.alloc(4 + expectedEncodings.length * 4)
+    expectedSetEncodings.writeUInt8(CLIENT_SET_ENCODINGS, 0)
+    expectedSetEncodings.writeUInt16BE(expectedEncodings.length, 2)
+    expectedEncodings.forEach((enc, i) => expectedSetEncodings.writeInt32BE(enc, 4 + i * 4))
+    expect(setEncodings).toEqual(expectedSetEncodings)
 
     // 末尾是首次（非增量）帧请求
     const tail = out.subarray(out.length - 10)
@@ -651,6 +709,118 @@ describe('FramebufferUpdate 解码', () => {
     expect(frame.framebufferHeight).toBe(768)
   })
 
+  it('ExtendedDesktopSize(-308) result=0：更新尺寸/主屏 id 并发出 desktopSize 事件', () => {
+    const { protocol } = handshake()
+    protocol.drainOutbox()
+    expect(protocol.supportsExtendedDesktopSize).toBe(false)
+
+    const screens: TestScreen[] = [
+      { id: 7, x: 0, y: 0, width: 1024, height: 768, flags: 0 },
+      { id: 2, x: 1024, y: 0, width: 800, height: 600, flags: 1 }, // primary
+    ]
+    const events = protocol.feed(fbUpdate([edsRect(1, 0, 1024, 768, screens)]))
+
+    expect(protocol.supportsExtendedDesktopSize).toBe(true)
+    expect(protocol.primaryScreenId).toBe(2)
+    expect(protocol.lastDesktopSizeResult).toBe(0)
+    expect(protocol.screenInfo).toMatchObject({ width: 1024, height: 768 })
+    expect(protocol.screenLayout).toEqual(screens)
+
+    const desktop = events.find((e) => e.type === 'desktopSize')
+    expect(desktop).toMatchObject({
+      type: 'desktopSize',
+      width: 1024,
+      height: 768,
+      reason: 1,
+      result: 0,
+      screens,
+    })
+    const frame = events.find((e) => e.type === 'frame') as {
+      framebufferWidth: number
+      framebufferHeight: number
+    }
+    expect(frame.framebufferWidth).toBe(1024)
+    expect(frame.framebufferHeight).toBe(768)
+  })
+
+  it('ExtendedDesktopSize(-308) result!=0：记录支持与失败码，不改尺寸/不产生 desktopSize', () => {
+    const { protocol } = handshake() // 初始 800x600
+    protocol.drainOutbox()
+
+    const events = protocol.feed(fbUpdate([edsRect(1, 3, 1024, 768, [PRIMARY_SCREEN])]))
+
+    expect(protocol.supportsExtendedDesktopSize).toBe(true)
+    expect(protocol.lastDesktopSizeResult).toBe(3)
+    expect(protocol.screenInfo).toMatchObject({ width: 800, height: 600 })
+    expect(events.some((e) => e.type === 'desktopSize')).toBe(false)
+    const frame = events.find((e) => e.type === 'frame') as {
+      framebufferWidth: number
+      framebufferHeight: number
+    }
+    expect(frame.framebufferWidth).toBe(800)
+    expect(frame.framebufferHeight).toBe(600)
+  })
+
+  it('★ ExtendedDesktopSize 负载头是 u8 screenCount + 3 字节 padding（真实 TigerVNC 抓包字节）', () => {
+    const { protocol } = handshake() // 初始 800x600
+    protocol.drainOutbox()
+    // 精确字节：rect header(reason=0,result=0,1280x800,encoding=-308)
+    // + payload: 01 00 00 00 (screenCount=1, pad[3]) + 16 字节 screen
+    // screen: id=6b8b4567, x=0, y=0, w=1280, h=800, flags=0
+    const update = fbUpdate([
+      Buffer.concat([
+        rectHeader(0, 0, 1280, 800, PSEUDO_ENCODING_EXTENDED_DESKTOP_SIZE),
+        Buffer.from('01000000', 'hex'),
+        Buffer.from('6b8b4567000000000500032000000000', 'hex'),
+      ]),
+    ])
+    expect(update).toHaveLength(4 + 12 + 4 + 16)
+
+    const events = protocol.feed(update)
+    expect(events.find((e) => e.type === 'error')).toBeUndefined()
+    expect(events.find((e) => e.type === 'desktopSize')).toMatchObject({
+      type: 'desktopSize',
+      width: 1280,
+      height: 800,
+      reason: 0,
+      result: 0,
+    })
+    expect(protocol.screenInfo).toMatchObject({ width: 1280, height: 800 })
+    expect(protocol.screenLayout).toEqual([
+      { id: 0x6b8b4567, x: 0, y: 0, width: 1280, height: 800, flags: 0 },
+    ])
+    // flags 未标记 primary 时，取原点屏幕的 id（TigerVNC 真实 id 非 0）
+    expect(protocol.primaryScreenId).toBe(0x6b8b4567)
+  })
+
+  it('ExtendedDesktopSize 负载不完整时等待更多字节（不提前提交状态/事件）', () => {
+    const { protocol } = handshake()
+    protocol.drainOutbox()
+
+    const screens: TestScreen[] = [
+      { id: 0, x: 0, y: 0, width: 1024, height: 768, flags: 1 },
+      { id: 1, x: 1024, y: 0, width: 640, height: 480, flags: 0 },
+    ]
+    const full = fbUpdate([edsRect(1, 0, 1024, 768, screens)])
+
+    // 截在第二个 Screen 结构中间：屏幕布局需要 2+32=34 字节，只给到一半
+    const cut = full.length - 9
+    const partial = protocol.feed(full.subarray(0, cut))
+    expect(partial.some((e) => e.type === 'desktopSize' || e.type === 'frame')).toBe(false)
+    expect(protocol.supportsExtendedDesktopSize).toBe(false)
+    expect(protocol.screenInfo).toMatchObject({ width: 800, height: 600 })
+
+    // 补齐剩余字节后才产生一次完整事件
+    const rest = protocol.feed(full.subarray(cut))
+    expect(rest.filter((e) => e.type === 'desktopSize')).toHaveLength(1)
+    expect(rest.find((e) => e.type === 'desktopSize')).toMatchObject({
+      width: 1024,
+      height: 768,
+    })
+    expect(protocol.supportsExtendedDesktopSize).toBe(true)
+    expect(protocol.screenInfo).toMatchObject({ width: 1024, height: 768 })
+  })
+
   it('不支持的编码 → 明确报错（而不是静默丢帧）', () => {
     const { protocol } = handshake()
     protocol.drainOutbox()
@@ -791,6 +961,68 @@ describe('客户端消息编码', () => {
     expect(buf).toHaveLength(10)
     expect(buf.readUInt8(0)).toBe(CLIENT_FB_UPDATE_REQUEST)
     expect(buf.readUInt8(1)).toBe(1)
+  })
+
+  it('requestDesktopSize：未 ready / 未观测到 EDS 时拒绝且不写 outbox', () => {
+    const notReady = new RfbProtocol()
+    expect(notReady.requestDesktopSize(1024, 768)).toBe(false)
+    expect(notReady.drainOutbox()).toHaveLength(0)
+
+    const { protocol } = handshake()
+    protocol.drainOutbox()
+    // 尚未收到 -308 伪矩形：服务端是否支持 EDS 未知
+    expect(protocol.requestDesktopSize(1024, 768)).toBe(false)
+    expect(protocol.drainOutbox()).toHaveLength(0)
+  })
+
+  it('requestDesktopSize：发出精确 24 字节 SetDesktopSize（使用 primary screen id）', () => {
+    const { protocol } = handshake()
+    protocol.drainOutbox()
+    // 让服务端上报 EDS 且 primary screen id = 2
+    protocol.feed(
+      fbUpdate([
+        edsRect(1, 0, 1024, 768, [
+          { id: 0, x: 0, y: 0, width: 1024, height: 768, flags: 0 },
+          { id: 2, x: 1024, y: 0, width: 640, height: 480, flags: 1 },
+        ]),
+      ]),
+    )
+    protocol.drainOutbox()
+
+    expect(protocol.requestDesktopSize(1280, 800)).toBe(true)
+    const out = protocol.drainOutbox()
+    expect(out).toHaveLength(24)
+    expect(out.readUInt8(0)).toBe(CLIENT_SET_DESKTOP_SIZE)
+    expect(out).toEqual(
+      Buffer.from(
+        [
+          'fb', // type = 251
+          '00', // pad
+          '05', '00', // width = 1280
+          '03', '20', // height = 800
+          '01', // number-of-screens = 1
+          '00', // pad
+          '00', '00', '00', '02', // screen id = primary = 2
+          '00', '00', // x = 0
+          '00', '00', // y = 0
+          '05', '00', // width = 1280
+          '03', '20', // height = 800
+          '00', '00', '00', '00', // flags = 0
+        ].join(''),
+        'hex',
+      ),
+    )
+  })
+
+  it('requestDesktopSize：非法尺寸返回 false 且不写 outbox', () => {
+    const { protocol } = handshake()
+    protocol.drainOutbox()
+    protocol.feed(fbUpdate([edsRect(1, 0, 1024, 768, [PRIMARY_SCREEN])]))
+    protocol.drainOutbox()
+    expect(protocol.requestDesktopSize(0, 768)).toBe(false)
+    expect(protocol.requestDesktopSize(65536, 768)).toBe(false)
+    expect(protocol.requestDesktopSize(1024.5, 768)).toBe(false)
+    expect(protocol.drainOutbox()).toHaveLength(0)
   })
 })
 

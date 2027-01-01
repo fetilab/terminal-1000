@@ -206,7 +206,17 @@ export const Actions = {
     'resize',
   ] as const,
 
-  vnc: ['connect', 'disconnect', 'sendPointer', 'sendKey', 'sendWheel', 'sendClipboard', 'refresh'] as const,
+  vnc: [
+    'connect',
+    'disconnect',
+    'sendPointer',
+    'sendKey',
+    'sendWheel',
+    'sendClipboard',
+    /** 请求远端改变分辨率（ExtendedDesktopSize + SetDesktopSize，不支持时如实回 supported:false） */
+    'sendResize',
+    'refresh',
+  ] as const,
 
   rdp: [
     'connect',
