@@ -391,7 +391,7 @@ export interface MonitorPanelProps {
 const MISSING_HINT: Record<MonitorCardKind, string> = {
   system: '等待首次采集…',
   cpu: '等待 CPU 采样…',
-  memory: '没有读到 /proc/meminfo（该环境可能不是 Linux）',
+  memory: '没有读到内存信息（脚本未返回 memory；/proc 数据源只有 Linux 提供，本机 macOS/Windows 可能没有该卡片）',
   network: '没有读到可用网卡（/proc/net/dev 为空）',
   disk: '没有采集到分区（容器 / 只读根文件系统常见）',
   process: '没有采集到进程列表（ps 不可用或权限不足）',

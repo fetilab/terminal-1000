@@ -1797,7 +1797,15 @@ export function setTabMode(tabId: string, mode: 'terminal' | 'sftp'): void {
 export function toggleTabMonitor(tabId: string): void {
   const tab = state.tabs.find((t) => t.tabId === tabId)
   if (!tab) return
-  updateTab(tabId, { monitorOpen: !tab.monitorOpen })
+  const opening = !tab.monitorOpen
+  updateTab(tabId, { monitorOpen: opening })
+  // 兜底：面板展开但这个会话的采集从未启动过（旧会话、或 openLocalTerminal
+  // 当刻启动失败留下的空窗），就在展开的那一刻把采集拉起来 —— 否则面板开着
+  // 却永远停在"等待首次采集"。已有状态（starting/running/…）不重复 start，
+  // 避免打断正在进行的调度；失败（unavailable）交给面板里的手动刷新恢复。
+  if (opening && tab.sessionId && state.monitorStatus[tab.sessionId] === undefined) {
+    void startMonitor(tab.sessionId)
+  }
 }
 
 export function toggleTabFiles(tabId: string): void {
@@ -1924,7 +1932,14 @@ export async function openLocalTerminal(shell?: string): Promise<void> {
       shell === undefined ? {} : { shell },
     )
     const ptyId = res?.ptyId
-    updateTab(tab.tabId, { sessionId: ptyId, state: ptyId ? 'ready' : 'failed' })
+    if (ptyId) {
+      // 与 SSH 连接一致：打开即监控（本机走脚本模式，probeAgent 不会弹安装询问），
+      // 右栏监控面板默认展开 —— 右栏只是展示面，采集不因面板开关而启停。
+      updateTab(tab.tabId, { sessionId: ptyId, state: 'ready', monitorOpen: true })
+      void beginSessionMonitoring(ptyId)
+    } else {
+      updateTab(tab.tabId, { state: 'failed' })
+    }
   } catch (err) {
     updateTab(tab.tabId, { state: 'failed', message: errorText(err) })
     toast.warn(`本地终端不可用：${errorText(err)}`)

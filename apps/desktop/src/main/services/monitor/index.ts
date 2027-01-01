@@ -6,18 +6,29 @@
  *
  * 动作清单见 packages/shared/src/ipc.ts 的 Actions.monitor。
  * - 采集器单例、惰性创建（启动路径不初始化网络子系统，利于冷启动）。
- * - 取会话走中立契约 `requireSession`，不 import ssh 服务内部实现。
+ * - 监控目标有两类：SSH 会话（session-registry 的 `getSession`，exec 走远端 shell）
+ *   与本地 PTY 会话（可写注册表 `kind === 'pty'`，exec 用本机 child_process 跑）。
+ *   两者都走中立契约解析，不 import ssh / pty 服务的内部实现。
  * - 事件经 ctx.emit 广播；日志用注入的 ctx.logger（本模块不直接 import logger，
  *   避免 import 链把 Electron 运行时拖进单测）。
  */
 
 import { z } from 'zod'
+import { exec as childExec } from 'node:child_process'
 import { join } from 'node:path'
+import { userInfo } from 'node:os'
 import type { SFTPWrapper } from 'ssh2'
 import { Events, type AgentProbeInfo } from '@t1000/shared'
 import { AppError } from '../../errors'
 import type { IpcContext, IpcHandler } from '../../ipc/router'
-import { requireSession, subscribeSessionClosed } from '../session-registry'
+import {
+  getWritable,
+  getSession,
+  requireSession,
+  subscribeSessionClosed,
+  type ExecResult,
+  type SshSessionHandle,
+} from '../session-registry'
 import { AgentPrefs, AgentService } from './agent'
 import { AGENT_VERSION } from './agent-source'
 import { MonitorCollector, type CollectorTransport } from './collector'
@@ -40,6 +51,7 @@ export function shutdownMonitor(): void {
  * 监控代理是 5MB 级的静态二进制，没法用 base64 + heredoc 过命令行（ARG_MAX 约 2MB），
  * 所以走 SFTP 写文件流。写完由远端 `chmod + mv` 原子激活 —— 中途断开也不会
  * 留下一个"看起来存在、其实是半个文件"的可执行文件。
+ * 只在 SSH 会话上调用：本地 PTY 会话在 installAgent 入口就被拒绝，到不了这里。
  */
 async function putRemoteFile(
   sessionId: string,
@@ -63,12 +75,84 @@ async function putRemoteFile(
   }
 }
 
-function requireSessionOrThrow(sessionId: string): ReturnType<typeof requireSession> {
+function requireSessionOrThrow(sessionId: string): SshSessionHandle {
   try {
     return requireSession(sessionId)
   } catch (err) {
     throw AppError.notConnected(err instanceof Error ? err.message : String(err))
   }
+}
+
+// ── 监控目标解析（SSH / 本地 PTY）──────────────────────
+
+/** 本地 exec 的兜底超时（collector 传进来的命令都带明确超时，这条只防漏） */
+const LOCAL_EXEC_FALLBACK_TIMEOUT_MS = 10_000
+/** 采集输出上限：进程列表大机器上可到几百 KB，8MB 足够宽裕 */
+const LOCAL_EXEC_MAX_BUFFER_BYTES = 8 * 1024 * 1024
+
+/**
+ * 监控目标 = 一个"能跑命令"的会话。
+ *
+ * 这里刻意**不**给 session-registry 扩展本地会话契约：pty 域只需要被监控
+ * "借走一条命令通道"，没有 SFTP/端口转发这类原生能力，单独造一个 Handle
+ * 接口反而让两个域多一层耦合。判定依据：可写注册表里 `kind === 'pty'` 的条目
+ * 就是本地 PTY（SSH 会话登记的是 kind 'ssh'，telnet 不具备 exec 能力，不支持监控）。
+ */
+type MonitorTarget =
+  | { kind: 'ssh'; session: SshSessionHandle }
+  | { kind: 'local-pty'; username: string }
+
+/** 解析监控目标；不存在 / 不支持监控的会话统一报 NOT_CONNECTED */
+function resolveMonitorTarget(sessionId: string): MonitorTarget {
+  const session = getSession(sessionId)
+  if (session) return { kind: 'ssh', session }
+  if (getWritable(sessionId)?.kind === 'pty') {
+    return { kind: 'local-pty', username: localUsername() }
+  }
+  throw AppError.notConnected(`会话不存在或已断开: ${sessionId}`)
+}
+
+/** 本机当前用户名（探测信息展示用）；userInfo 失败时退到环境变量 */
+function localUsername(): string {
+  try {
+    return userInfo().username
+  } catch {
+    return process.env['USER'] ?? process.env['USERNAME'] ?? 'user'
+  }
+}
+
+/**
+ * 在**本机**执行一条采集命令。
+ *
+ * 安全边界：command 一律来自 collector 的固定脚本/枚举（scripts.ts），
+ * 不拼接用户输入，不存在注入面。`child_process.exec` 的平台差异恰好是我们要的：
+ * Linux/macOS 走 /bin/sh（POSIX 脚本可用），Windows 走 cmd.exe
+ * （scripts 的 PowerShell 命令可直接执行）。
+ * 超时/非零退出也把已产出的 stdout/stderr 带回去 —— 解析器对噪声宽容，
+ * 半截输出好过全空，与 SSH exec 的容错语义一致。
+ */
+function localExec(command: string, timeoutMs?: number): Promise<ExecResult> {
+  return new Promise((resolve) => {
+    childExec(
+      command,
+      {
+        timeout: timeoutMs ?? LOCAL_EXEC_FALLBACK_TIMEOUT_MS,
+        maxBuffer: LOCAL_EXEC_MAX_BUFFER_BYTES,
+        windowsHide: true,
+      },
+      (error, stdout, stderr) => {
+        // exec 的 error.code 可能是退出码（number）也可能是 'ENOENT' 等系统错误码（string）；
+        // ExecResult 的契约是 number，取不到就 -1（与"无法获取退出码"的语义一致）
+        const rawCode: unknown = error !== null ? (error as { code?: unknown }).code : undefined
+        const code = typeof rawCode === 'number' ? rawCode : error ? -1 : 0
+        resolve({
+          stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),
+          stderr: typeof stderr === 'string' ? stderr : String(stderr ?? ''),
+          code,
+        })
+      },
+    )
+  })
 }
 
 function getCollector(ctx: IpcContext): MonitorCollector {
@@ -77,11 +161,16 @@ function getCollector(ctx: IpcContext): MonitorCollector {
 
   const transport: CollectorTransport = {
     exec: (sessionId, command, timeoutMs) => {
-      const session = requireSessionOrThrow(sessionId)
-      return session.exec(command, timeoutMs === undefined ? undefined : { timeoutMs })
+      const target = resolveMonitorTarget(sessionId)
+      if (target.kind === 'local-pty') return localExec(command, timeoutMs)
+      return target.session.exec(command, timeoutMs === undefined ? undefined : { timeoutMs })
     },
-    // 代理优先；AgentService 自己负责"没装就返回 null"，采集器据此回退脚本
-    agentSample: (sessionId, modules, options) => getAgentService(ctx).sample(sessionId, modules, options),
+    // 代理优先；AgentService 自己负责"没装就返回 null"，采集器据此回退脚本。
+    // 本地 PTY 没有远端代理/SSH 隧道，恒走脚本模式（返回 null）。
+    agentSample: (sessionId, modules, options) => {
+      if (getSession(sessionId) === undefined) return Promise.resolve(null)
+      return getAgentService(ctx).sample(sessionId, modules, options)
+    },
   }
 
   collector = new MonitorCollector(transport, {
@@ -163,7 +252,7 @@ export const monitorHandlers: Record<string, IpcHandler> = {
     const { sessionId, cards, processLimit, failurePauseThreshold } = startSchema.parse(payload)
     const target = getCollector(ctx)
     // 先探测一次会话存在性，给出 NOT_CONNECTED 而不是 INTERNAL
-    requireSessionOrThrow(sessionId)
+    resolveMonitorTarget(sessionId)
 
     const settings = {
       ...(cards === undefined ? {} : { cards }),
@@ -187,7 +276,7 @@ export const monitorHandlers: Record<string, IpcHandler> = {
     const target = getCollector(ctx)
 
     if (force === true) {
-      requireSessionOrThrow(sessionId)
+      resolveMonitorTarget(sessionId)
       return target.snapshot(sessionId, { force: true })
     }
     const cached = target.peek(sessionId)
@@ -209,7 +298,7 @@ export const monitorHandlers: Record<string, IpcHandler> = {
   /** 手动刷新：清失败计数，已暂停则恢复调度 */
   refresh: async (payload, ctx) => {
     const { sessionId } = sessionSchema.parse(payload)
-    requireSessionOrThrow(sessionId)
+    resolveMonitorTarget(sessionId)
     return getCollector(ctx).refresh(sessionId)
   },
 
@@ -221,7 +310,27 @@ export const monitorHandlers: Record<string, IpcHandler> = {
    */
   probeAgent: async (payload, ctx) => {
     const { sessionId } = sessionSchema.parse(payload)
-    const session = requireSessionOrThrow(sessionId)
+    const target = resolveMonitorTarget(sessionId)
+    if (target.kind === 'local-pty') {
+      // 本机不走监控代理：没有安装概念，脚本模式直接可用。
+      // decision:'never' + arch:null 让渲染层的安装询问分支永远不会命中，不弹窗。
+      return {
+        sessionId,
+        host: 'localhost',
+        port: null,
+        username: target.username,
+        machine: null,
+        arch: null,
+        home: null,
+        installed: false,
+        version: null,
+        state: null,
+        decision: 'never',
+        needsUpgrade: false,
+        agentVersion: AGENT_VERSION,
+      } satisfies AgentProbeInfo
+    }
+    const session = target.session
     const probe = await getAgentService(ctx).probe(sessionId)
     return {
       ...probe,
@@ -242,7 +351,10 @@ export const monitorHandlers: Record<string, IpcHandler> = {
   /** 安装并启动代理（用户点了"安装并启用"） */
   installAgent: async (payload, ctx) => {
     const { sessionId } = sessionSchema.parse(payload)
-    requireSessionOrThrow(sessionId)
+    const target = resolveMonitorTarget(sessionId)
+    if (target.kind === 'local-pty') {
+      throw AppError.unsupported('本机终端不支持监控代理：代理只用于远端服务器，本机采集走内置脚本')
+    }
     const result = await getAgentService(ctx).install(sessionId)
     return { ...result, tunnel: 'ssh-direct-tcpip' as const }
   },
@@ -250,7 +362,9 @@ export const monitorHandlers: Record<string, IpcHandler> = {
   /** 停止代理（保留文件，下次连接会自动再启动） */
   stopAgent: async (payload, ctx) => {
     const { sessionId } = sessionSchema.parse(payload)
-    requireSessionOrThrow(sessionId)
+    if (resolveMonitorTarget(sessionId).kind === 'local-pty') {
+      throw AppError.unsupported('本机终端没有监控代理可停止')
+    }
     await getAgentService(ctx).stop(sessionId, false)
     return { stopped: true }
   },
@@ -258,7 +372,9 @@ export const monitorHandlers: Record<string, IpcHandler> = {
   /** 卸载代理（删文件 + 停止 + 记住"不再安装"） */
   uninstallAgent: async (payload, ctx) => {
     const { sessionId } = sessionSchema.parse(payload)
-    requireSessionOrThrow(sessionId)
+    if (resolveMonitorTarget(sessionId).kind === 'local-pty') {
+      throw AppError.unsupported('本机终端没有监控代理可卸载')
+    }
     await getAgentService(ctx).stop(sessionId, true)
     return { uninstalled: true }
   },
