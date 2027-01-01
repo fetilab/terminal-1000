@@ -482,6 +482,7 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
                       sessionId={tab.sessionId}
                       title={tab.title}
                       viewOnly={(conn as VncConnection | undefined)?.viewOnly === true}
+                      clipboardShare={(conn as VncConnection | undefined)?.clipboardShare !== false}
                       scaleViewport={(conn as VncConnection | undefined)?.scaleViewport === true}
                       clipViewport={(conn as VncConnection | undefined)?.clipViewport === true}
                     />
@@ -492,6 +493,7 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
                       host={(conn as RdpConnection | undefined)?.host ?? ''}
                       width={(conn as RdpConnection | undefined)?.width ?? 1280}
                       height={(conn as RdpConnection | undefined)?.height ?? 800}
+                      clipboardShare={(conn as RdpConnection | undefined)?.clipboardShare !== false}
                       {...(tab.message === undefined ? {} : { errorMessage: tab.message })}
                     />
                   ) : tab.kind === 'tunnel' && conn ? (

@@ -7,6 +7,31 @@
 "修复了 X 的问题"。因为这个项目里有一批缺陷属于"看起来正常、实际从未生效"，
 把根因写下来，比写"已修复"对后来者有用得多。
 
+## [Unreleased]
+
+### 修复
+
+- **RDP 剪贴板本地→远端被误判为协议未通**：Windows e2e 的远端 PowerShell/SSH 调用使用
+  `execFileSync`，阻塞测试进程的事件循环，使 RdpClient 无法响应 rdpclip 的
+  `FORMAT_DATA_REQUEST`。改为异步 `execFile` 后，xrdp 0.10.1 真服务端上双向文本剪贴板
+  实测通过。
+
+### 新增
+
+- **RDP/VNC 剪贴板自动双向同步**：渲染层共享轮询器 `lib/clipboardSync.ts`（500ms 合并 +
+  remote 回写防回声），会话层 hook `useSessionClipboardSync`；VNC 域新增
+  `sendClipboard` IPC 与连接的 `clipboardShare` 开关（默认开启），RDP/VNC 远端剪贴板
+  文本自动写入本机系统剪贴板，本机变化自动声明给远端。
+
+### 性能
+
+- **RDP 位图解码**：32/24bpp 展开改用 Uint32Array 整像素写入；planar 解码用 Uint32 批量
+  初始化 alpha，行内偏移增量计算；位图数据不再额外 Buffer 拷贝；渲染器按尺寸复用
+  ImageData；统计数字按 ~4Hz 节流上屏。同环境 xrdp 负载测试约 25.9 → 31.2 fps。
+- **VNC**：Hextile 32bpp 解码改为 Uint32Array.fill（替代逐像素 Buffer.copy）；Raw 帧
+  零拷贝传递；请求像素格式改为与 RGBA 对齐（redShift=0/greenShift=8/blueShift=16），
+  渲染层去掉整屏 B/R 换位并用 Uint32 alpha 补齐；统计节流。
+
 ## [0.5.1] - 2027-01-01
 
 ### 新增

@@ -35,7 +35,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -54,12 +54,38 @@ const d = host && helper ? describe : describe.skip
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
-function ps(command: string): string {
-  return execFileSync('node', [helper, '--ps', command], { encoding: 'utf8', timeout: 90_000 })
+/**
+ * 必须用**异步**子进程调用远端脚本。
+ *
+ * 早期这里用 execFileSync：在本地 PowerShell/SSH 等待远端返回的整段时间里，
+ * 测试进程的事件循环被完全阻塞，RdpClient 根本读不到 rdpclip 发来的
+ * FORMAT_DATA_REQUEST，也就无法回 FORMAT_DATA_RESPONSE —— 远端 Get-Clipboard
+ * 一直等到超时。现象看起来像"本地→远端剪贴板不通"，实际是测试自己死锁。
+ * 改成异步后，客户端可以在远端脚本等待期间正常收发通道消息。
+ */
+function runAsync(args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'node',
+      args,
+      { encoding: 'utf8', timeout: 90_000 },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error(`${err.message}\n${stderr || ''}`.trim()))
+          return
+        }
+        resolve(stdout)
+      },
+    )
+  })
 }
 
-function put(local: string, remote: string): void {
-  execFileSync('node', [helper, '--put', local, remote], { encoding: 'utf8', timeout: 90_000 })
+function ps(command: string): Promise<string> {
+  return runAsync([helper, '--ps', command])
+}
+
+function put(local: string, remote: string): Promise<void> {
+  return runAsync([helper, '--put', local, remote]).then(() => undefined)
 }
 
 /**
@@ -67,7 +93,7 @@ function put(local: string, remote: string): void {
  *
  * 每个 action 都用一个独立的名字，避免并发/残留互相覆盖。
  */
-function runInteractive(body: string, tag: string, waitSeconds = 30): string {
+async function runInteractive(body: string, tag: string, waitSeconds = 30): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), 't1000-win-'))
   const outRemote = `C:/t1000/${tag}.out.txt`
   const payloadRemote = `C:/t1000/${tag}.payload.ps1`
@@ -84,13 +110,13 @@ function runInteractive(body: string, tag: string, waitSeconds = 30): string {
       `($t1000Out | Out-String) | Out-File -Encoding utf8 '${outRemote}'\n`,
     'utf8',
   )
-  put(payloadLocal, payloadRemote)
-  ps(
+  await put(payloadLocal, payloadRemote)
+  await ps(
     `Remove-Item '${outRemote}' -ErrorAction SilentlyContinue; ` +
       `powershell -NoProfile -ExecutionPolicy Bypass -File C:\\t1000\\run-interactive.ps1 ` +
       `-Script '${payloadRemote.replace(/\//g, '\\')}' -WaitSeconds ${String(waitSeconds)}`,
   )
-  const text = ps(
+  const text = await ps(
     `if (Test-Path '${outRemote}') { Get-Content '${outRemote}' -Raw } else { '<<MISSING>>' }`,
   )
   return text.replace(/\r/g, '').trim()
@@ -155,15 +181,15 @@ async function open(): Promise<Harness> {
  *
  * 先 logoff 掉旧会话，下一次连接就会新建会话，rdpclip 随之重新初始化。
  */
-function logoffDesktopSession(): void {
+async function logoffDesktopSession(): Promise<void> {
   const id = process.env.T1000_RDP_WIN_SESSION ?? '1'
   try {
-    ps(`logoff ${id} 2>$null; 'ok'`)
+    await ps(`logoff ${id} 2>$null; 'ok'`)
   } catch {
     /* 会话本来就不存在时 logoff 会返回非 0，忽略 */
   }
   // 给 TermService 一点时间把会话真正销毁，否则新连接还会挂到旧会话上
-  execFileSync('sleep', ['3'])
+  await sleep(3000)
 }
 
 
@@ -222,7 +248,7 @@ d('RDP 真实 Windows 服务端', () => {
   }, 60_000)
 
   it('剪贴板 本地→远端（远端 Get-Clipboard 能读到我们的文本）', async () => {
-    logoffDesktopSession()
+    await logoffDesktopSession()
     const h = await open()
     try {
       await waitForWithDiag(
@@ -237,7 +263,7 @@ d('RDP 真实 Windows 服务端', () => {
       const token = `T1000-L2R-${String(Date.now())}`
       expect(h.client.setClipboardText(token)).toBe(true)
       await sleep(800)
-      const getOut = runInteractive('Get-Clipboard', 'clip-get')
+      const getOut = await runInteractive('Get-Clipboard', 'clip-get')
       console.log(`[rdp-win] 远端读到：${getOut.slice(0, 80)}`)
       expect(getOut).toContain(token)
       console.log(`[rdp-win] 本地→远端 OK：${token}`)
@@ -249,7 +275,7 @@ d('RDP 真实 Windows 服务端', () => {
   }, 120_000)
 
   it('剪贴板 远端→本地（远端 Set-Clipboard 后我们收到事件）', async () => {
-    logoffDesktopSession()
+    await logoffDesktopSession()
     const h = await open()
     try {
       await waitForWithDiag(
@@ -267,7 +293,7 @@ d('RDP 真实 Windows 服务端', () => {
       const token = `T1000-R2L-${String(Date.now())}`
       // 剪贴板内容属于"拥有它的进程"：PowerShell 一退出内容就可能失效，
       // 所以让它在设置完之后**多活 3 秒**，rdpclip 才有机会把 FORMAT_LIST 发出来。
-      const setOut = runInteractive(
+      const setOut = await runInteractive(
         `Set-Clipboard -Value '${token}'; Start-Sleep -Seconds 3; Get-Clipboard`,
         'clip-set',
       )

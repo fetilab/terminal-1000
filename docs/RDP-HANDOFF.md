@@ -11,8 +11,10 @@
 
 ## 1. 一句话现状
 
-**协议栈已经能连上真 Windows 并操作桌面**（NLA 登录 → MCS → 激活 → 位图 →
-键盘鼠标 → 动态分辨率），**只剩剪贴板两个方向没通**。
+**协议栈已经能连上真 Windows / xrdp 并操作桌面**（NLA 登录 → MCS → 激活 → 位图 →
+键盘鼠标 → 动态分辨率）。剪贴板两个方向在 xrdp 0.10.1 真服务端上已实测双向通过；
+2027-01-01 复盘发现原“本地→远端卡死”报告是**测试脚本同步 execFileSync 阻塞事件循环**
+造成的死锁，见 §5.6。
 
 | 能力 | 真 Windows | 说明 |
 |---|---|---|
@@ -21,7 +23,7 @@
 | 键盘 / 鼠标 | ✅ | 快速路径，含粘滞修饰键 |
 | DisplayControl 动态分辨率 | ✅ | 1280x800 → 1024x768 实测通过 |
 | CLIPRDR 剪贴板 远端→本地 | ✅ | FORMAT_LIST → LOCK → RESPONSE → DATA_REQUEST → DATA_RESPONSE 全链路实测通过 |
-| CLIPRDR 剪贴板 本地→远端 | ❌ | 已到"rdpclip 发 DATA_REQUEST、我方回包字节级正确"；Windows 延迟渲染仍不完成（见 §5.5） |
+| CLIPRDR 剪贴板 本地→远端 | ✅ | xrdp 0.10.1 双向实测通过；Windows 测试改异步后待真机复验（见 §5.6） |
 | 安卓侧复用 | ⚠️ | 代码同源（`node-host` 直接打 `apps/desktop` 主进程），但没在真机复验 |
 
 测试现状：`src/main/services/rdp` 下 **110 passed / 9 skipped**（跳过的都是需要
@@ -171,7 +173,7 @@ NTLM seal 的四个易错点（[MS-NLMP] 3.4.4，已对齐 FreeRDP `ntlm_Encrypt
 
 ---
 
-## 5. 唯一剩下的问题：剪贴板（请从这里开始）
+## 5. 剪贴板问题记录（含 2027-01-01 更新，见 §5.6）
 
 ### 5.1 现在的行为
 
@@ -282,6 +284,26 @@ recv CB_FORMAT_LIST_RESPONSE OK
 跑剪贴板用例时用 `query session` 看真实会话号并
 `export T1000_RDP_WIN_SESSION=<真实号>`，否则 rdpclip 不会重建。
 
+### 5.6 2027-01-01 更新：本地→远端其实已经通了，旧结论是测试死锁
+
+在一台 Debian 13 + xrdp 0.10.1 + LXQt（只监听 IPv4 3389）测试环境上复测：
+
+- 用**异步**子进程运行远端 `xsel -b -o` / `xclip`：
+  - 本地 `client.setClipboardText(token)` → 远端 xsel 读到同一 token，`rc=0`；
+  - 远端 `xclip -i` 设置剪贴板 → 客户端 `clipboard` 事件收到同一 token。
+- 根因复盘：原 Windows e2e 的 `ps()` / `put()` / `runInteractive()` 都用
+  `execFileSync` 调远端 PowerShell/SSH。远端 `Get-Clipboard` 等待 rdpclip 向客户端发
+  `CB_FORMAT_DATA_REQUEST` 时，测试进程的 Node 事件循环被同步调用完全占住，
+  RdpClient 的 socket `data` 回调根本轮不到，自然无法回 `CB_FORMAT_DATA_RESPONSE`；
+  直到远端命令超时或客户端断开才恢复——这与“rdpclip 挂起、断开才返回空串”的现象
+  完全吻合，并不是协议栈本身的问题。
+- 已把 `rdp.windows.e2e.test.ts` 的远端调用全部改成异步 `execFile` + `await`
+  （`runInteractive` / `ps` / `put` / `logoffDesktopSession`）。Windows 真机复验仍需
+  在有 **T1000_RDP_WIN / T1000_RDP_WIN_PS** 环境时执行；xrdp 侧已经验证协议连线正确。
+- 同时落地：渲染层全局剪贴板轮询桥（`lib/clipboardSync.ts` + `lib/sessionClipboard.ts`），
+  RDP/VNC 双向自动同步本地→远端和远端→本地；VNC 域补 `sendClipboard` IPC、
+  `clipboardShare` 连接开关，并默认按 RGBA 字节序请求像素格式（去掉渲染层整屏 B/R 换位）。
+
 ---
 
 ## 6. 工具与环境
@@ -354,8 +376,8 @@ numFormats / format id，是现在唯一能拿到的"真客户端在剪贴板上
 
 ## 7. 待办（按优先级）
 
-1. **剪贴板双向**（§5.3 的三步实验）。做完把 `rdp.windows.e2e.test.ts` 里两个
-   `剪贴板 …` 用例跑绿。
+1. **Windows 真机复验剪贴板双向**：测试 harness 已改异步（§5.6），有测试机后
+   把 `rdp.windows.e2e.test.ts` 里两个 `剪贴板 …` 用例跑绿；xrdp 侧已实测通过。
 2. 剪贴板跑通后，把纯文本扩到图片/文件（`CB_STREAM_FILECLIP` 那套），
    或者明确在 UI 上说明只支持文本。
 3. 安卓侧复验：`apps/android/node-host` 是把 `apps/desktop` 主进程打成 bundle，

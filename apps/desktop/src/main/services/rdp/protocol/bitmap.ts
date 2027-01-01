@@ -82,7 +82,9 @@ export function parseBitmapUpdate(r: ByteReader, hasUpdateType: boolean): Bitmap
       if (mainBody > 0) bitmapLength = mainBody
       else bitmapLength = Math.max(0, bitmapLength - 8)
     }
-    const data = Buffer.from(r.bytes(Math.min(bitmapLength, r.remaining)))
+    // 直接引用入站缓冲的切片：fastpath/slowpath 在同一个同步回调里立刻
+    // base64 编码，不会在 parse 返回后再访问它；省掉每块位图一次拷贝。
+    const data = r.bytes(Math.min(bitmapLength, r.remaining))
     if (process.env.T1000_RDP_BITMAP_DUMP !== undefined && !dumped) {
       // 把第一块位图落盘，供离线分析（画面解不出来时最省时间的办法）
       dumped = true

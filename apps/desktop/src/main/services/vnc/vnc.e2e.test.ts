@@ -57,10 +57,11 @@ class Canvas {
           const dy = r.y + row
           if (dx < 0 || dy < 0 || dx >= this.width || dy >= this.height) continue
           const t = (dy * this.width + dx) * 4
-          // RFB 默认像素格式是 BGRA，ImageData/RGBA 需要换位
-          this.rgba[t] = buf[s + 2]! // R
-          this.rgba[t + 1] = buf[s + 1]! // G
-          this.rgba[t + 2] = buf[s]! // B
+          // 客户端请求的 32bpp 像素格式是 little-endian RGBA（redShift=0, greenShift=8,
+          // blueShift=16），字节序已与 ImageData 一致，只需把 padding 字节补成不透明。
+          this.rgba[t] = buf[s]!
+          this.rgba[t + 1] = buf[s + 1]!
+          this.rgba[t + 2] = buf[s + 2]!
           this.rgba[t + 3] = 255
         }
       }

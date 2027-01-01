@@ -266,6 +266,8 @@ export interface VncConnection {
   viewOnly?: boolean
   /** 允许多客户端共享同一会话 */
   shared?: boolean
+  /** 共享剪贴板（文本）；默认开启 */
+  clipboardShare?: boolean
   /** 缩放视口（窗口变化时自动缩放） */
   scaleViewport?: boolean
   /** 裁剪视口（窗口小于远端分辨率时裁剪） */

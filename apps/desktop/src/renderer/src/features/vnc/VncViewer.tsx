@@ -17,8 +17,9 @@
  * 指望后端给完整画面是错的 —— 那样带宽会翻几十倍。
  *
  * ## 像素格式
- * `pixels` 是 **32bpp little-endian BGRA**，而 `ImageData` 要 **RGBA**，
- * 所以必须把每像素的 B 与 R 换位（A 保持，交给浏览器做合成）。
+ * 客户端请求的 32bpp true colour 像素格式是 little-endian RGBA（redShift=0,
+ * greenShift=8, blueShift=16），与 ImageData 的字节序一致；服务端 padding
+ * 字节不保证为 255，绘制前把 alpha 补成不透明即可，省掉整屏 B↔R 换位。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -32,6 +33,8 @@ import { errorText } from '../../lib/format'
 import { useStoreShallow } from '../../lib/store'
 import './vnc.css'
 import { copyText } from '../../lib/clipboard'
+import { applyRemoteClipboard } from '../../lib/clipboardSync'
+import { useSessionClipboardSync } from '../../lib/sessionClipboard'
 
 interface FrameRect {
   x: number
@@ -59,7 +62,7 @@ const STATE_LABEL: Record<string, string> = {
   failed: '失败',
 }
 
-/* ── base64 → BGRA 字节 ───────────────────────── */
+/* ── base64 → RGBA 字节 ───────────────────────── */
 
 function base64ToBytes(b64: string): Uint8ClampedArray {
   const bin = atob(b64)
@@ -68,13 +71,14 @@ function base64ToBytes(b64: string): Uint8ClampedArray {
   return out
 }
 
-/** BGRA → RGBA（原地换位，只换 B 与 R；A 交给浏览器） */
-function bgraToRgbaInPlace(bytes: Uint8ClampedArray): void {
-  for (let i = 0; i + 3 < bytes.length; i += 4) {
-    const b = bytes[i] ?? 0
-    bytes[i] = bytes[i + 2] ?? 0
-    bytes[i + 2] = b
+/** 把 padding 字节补成不透明 alpha（RGBA 字节序已由 PREFERRED_PIXEL_FORMAT 对齐） */
+function ensureOpaque(bytes: Uint8ClampedArray): void {
+  if (bytes.length % 4 === 0 && bytes.byteOffset % 4 === 0) {
+    const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4)
+    for (let i = 0; i < words.length; i += 1) words[i] = ((words[i] ?? 0) | 0xff000000) >>> 0
+    return
   }
+  for (let i = 3; i < bytes.length; i += 4) bytes[i] = 255
 }
 
 /* ── X11 keysym ───────────────────────────────── */
@@ -147,6 +151,8 @@ export interface VncViewerProps {
   viewOnly: boolean
   scaleViewport: boolean
   clipViewport: boolean
+  /** 是否启用与本地系统剪贴板的自动双向同步 */
+  clipboardShare: boolean
 }
 
 export function VncViewer({
@@ -155,6 +161,7 @@ export function VncViewer({
   viewOnly,
   scaleViewport,
   clipViewport,
+  clipboardShare,
 }: VncViewerProps): React.JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null)
@@ -169,6 +176,8 @@ export function VncViewer({
   const [size, setSize] = useState<{ w: number; h: number } | null>(null)
   const [stats, setStats] = useState({ frames: 0, rects: 0 })
   const [clipboard, setClipboard] = useState<string | null>(null)
+  /** 统计上屏节流：每帧 setState 会把整块工具栏重渲染，必须按 ~4Hz 合并 */
+  const statsRef = useRef({ frames: 0, rects: 0, lastAt: 0 })
 
   const bellMode = useStoreShallow((s) => ({ bell: s.bellMode })).bell
 
@@ -187,7 +196,7 @@ export function VncViewer({
       try {
         if (r.pixels) {
           const bytes = base64ToBytes(r.pixels)
-          bgraToRgbaInPlace(bytes)
+          ensureOpaque(bytes)
           // 用 createImageData + set，而不是 new ImageData(bytes,...)：
           // 后者在 TS 5.9 的 typed-array 泛型下类型不兼容（Uint8ClampedArray<ArrayBufferLike>），
           // 而且 createImageData 由实现分配缓冲，也更贴近 2D 上下文的用法
@@ -215,7 +224,13 @@ export function VncViewer({
         // 单个矩形坏掉（尺寸不匹配/数据截断）不该整帧失败
       }
     }
-    setStats((s) => ({ frames: s.frames + 1, rects: s.rects + drawn }))
+    statsRef.current.frames += 1
+    statsRef.current.rects += drawn
+    const now = performance.now()
+    if (now - statsRef.current.lastAt >= 250) {
+      statsRef.current.lastAt = now
+      setStats({ frames: statsRef.current.frames, rects: statsRef.current.rects })
+    }
   }, [])
 
   const enqueue = useCallback(
@@ -273,6 +288,7 @@ export function VncViewer({
       subscribe(Events.VNC_CLIPBOARD, (p) => {
         if (p.sessionId !== sessionId) return
         setClipboard(p.text)
+        if (clipboardShare) void applyRemoteClipboard(p.text)
       }),
       subscribe(Events.VNC_BELL, (p) => {
         if (p.sessionId !== sessionId) return
@@ -302,7 +318,7 @@ export function VncViewer({
     return () => {
       for (const off of offs) off()
     }
-  }, [sessionId, bellMode])
+  }, [sessionId, bellMode, clipboardShare])
 
   /* ── 输入转发 ─────────────────────────────────── */
 
@@ -354,6 +370,7 @@ export function VncViewer({
   }, [size, clipViewport, scaleViewport])
 
   const ready = state === 'ready'
+  useSessionClipboardSync({ kind: 'vnc', sessionId, enabled: clipboardShare && !viewOnly, ready })
 
   return (
     <div className="vnc">

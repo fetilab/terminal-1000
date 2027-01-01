@@ -29,6 +29,8 @@ import { toast } from '../../components/Toast'
 import { invoke, subscribe } from '../../lib/ipc'
 import { errorText } from '../../lib/format'
 import { copyText } from '../../lib/clipboard'
+import { applyRemoteClipboard } from '../../lib/clipboardSync'
+import { useSessionClipboardSync } from '../../lib/sessionClipboard'
 import { pointerToCursor, RdpRenderer } from './render'
 import './rdp.css'
 
@@ -46,6 +48,8 @@ export interface RdpViewProps {
   host: string
   width: number
   height: number
+  /** 是否启用与本地系统剪贴板的自动双向同步（关闭后仍可手动粘贴/取回） */
+  clipboardShare: boolean
   /** 连接阶段的错误，原样展示 */
   errorMessage?: string
 }
@@ -63,6 +67,7 @@ export function RdpView({
   host,
   width,
   height,
+  clipboardShare,
   errorMessage,
 }: RdpViewProps): React.JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -82,6 +87,10 @@ export function RdpView({
   const [focused, setFocused] = useState(false)
 
   const ready = state === 'ready'
+  useSessionClipboardSync({ kind: 'rdp', sessionId, enabled: clipboardShare, ready })
+
+  /** 帧命令每 rAF 都执行；统计数字按 ~4Hz 上屏，别每帧触发 React 重渲染 */
+  const statsRef = useRef({ frames: 0, lastAt: 0 })
 
   /* ── 绘制 ─────────────────────────────────────── */
 
@@ -92,7 +101,11 @@ export function RdpView({
     if (!r || cmds.length === 0) return
     queueRef.current = []
     for (const cmd of cmds) r.apply(cmd)
-    setStats((s) => ({ ...s, frames: r.frames }))
+    const now = performance.now()
+    if (now - statsRef.current.lastAt >= 250) {
+      statsRef.current.lastAt = now
+      setStats((s) => ({ ...s, frames: r.frames }))
+    }
   }, [])
 
   /* ── 订阅帧（高频路径，不进 store） ───────────── */
@@ -146,6 +159,7 @@ export function RdpView({
       subscribe(Events.RDP_CLIPBOARD, (p) => {
         if (p.sessionId !== sessionId) return
         setClipboard(p.text)
+        if (clipboardShare) void applyRemoteClipboard(p.text)
       }),
       subscribe(Events.RDP_POINTER, (p) => {
         if (p.sessionId !== sessionId) return
@@ -165,7 +179,7 @@ export function RdpView({
     return () => {
       for (const off of offs) off()
     }
-  }, [sessionId, flush])
+  }, [sessionId, flush, clipboardShare])
 
   /* ── 输入 ─────────────────────────────────────── */
 

@@ -67,9 +67,8 @@ export class RdpRenderer {
   private palette = new Uint8Array(768)
   /** 位图缓存（我们目前没声明 MEMBLT，这里是为将来留的通道） */
   private cache = new Map<string, CacheEntry>()
-  /** 复用的 ImageData，避免每帧 new 几十次 */
-  private scratch: ImageData | null = null
-  private scratchKey = ''
+  /** 按尺寸复用的 ImageData 池，避免每块位图 new 一次 ImageData */
+  private scratchPool = new Map<string, ImageData>()
 
   frames = 0
   rects = 0
@@ -84,8 +83,7 @@ export class RdpRenderer {
   detach(): void {
     this.ctx = null
     this.canvas = null
-    this.scratch = null
-    this.scratchKey = ''
+    this.scratchPool.clear()
   }
 
   resize(w: number, h: number): void {
@@ -242,12 +240,15 @@ export class RdpRenderer {
         palette: cmd.bpp <= 8 ? this.palette : null,
       })
       const key = `${String(cmd.w)}x${String(cmd.h)}`
-      if (this.scratchKey !== key || !this.scratch) {
-        this.scratch = ctx.createImageData(cmd.w, cmd.h)
-        this.scratchKey = key
+      let img = this.scratchPool.get(key)
+      if (!img) {
+        img = ctx.createImageData(cmd.w, cmd.h)
+        // 尺寸种类有限（常见是整屏与若干个面板矩形）；做个上限避免异常流无限增长
+        if (this.scratchPool.size >= 32) this.scratchPool.clear()
+        this.scratchPool.set(key, img)
       }
-      this.scratch.data.set(rgba)
-      return this.scratch
+      img.data.set(rgba)
+      return img
     } catch {
       return null
     }

@@ -118,7 +118,14 @@ function recorder(): Recorder {
   }
 }
 
-function setup(options: { authType?: 'none' | 'vnc-password'; password?: string; viewOnly?: boolean } = {}) {
+function setup(
+  options: {
+    authType?: 'none' | 'vnc-password'
+    password?: string
+    viewOnly?: boolean
+    clipboardShare?: boolean
+  } = {},
+) {
   const sink = recorder()
   const timer = new FakeTimer()
   const sockets: FakeSocket[] = []
@@ -140,6 +147,7 @@ function setup(options: { authType?: 'none' | 'vnc-password'; password?: string;
     authType: options.authType ?? 'none',
     ...(options.password === undefined ? {} : { password: options.password }),
     ...(options.viewOnly === undefined ? {} : { viewOnly: options.viewOnly }),
+    ...(options.clipboardShare === undefined ? {} : { clipboardShare: options.clipboardShare }),
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T00:00:00.000Z',
   }
@@ -347,6 +355,21 @@ describe('VncManager：帧与输入', () => {
     expect(sink.clips[0]?.text).toBe('远端剪贴板')
   })
 
+  it('clipboardShare=false：远端 ServerCutText 不再上报给 UI', () => {
+    const { manager, sink, sockets, connection } = setup({ clipboardShare: false })
+    manager.connect(connection)
+    const socket = sockets[0] as FakeSocket
+    driveHandshake(socket)
+
+    const text = Buffer.from('不应同步', 'utf8')
+    const cut = Buffer.alloc(8 + text.length)
+    cut.writeUInt8(3, 0)
+    cut.writeUInt32BE(text.length, 4)
+    text.copy(cut, 8)
+    socket.emit('data', cut)
+    expect(sink.clips).toHaveLength(0)
+  })
+
   it('sendPointer / sendKey 写出正确报文', () => {
     const { manager, sockets, connection } = setup()
     const { sessionId } = manager.connect(connection)
@@ -395,6 +418,33 @@ describe('VncManager：帧与输入', () => {
     const written = socket.allWritten()
     expect(written.readUInt8(0)).toBe(6)
     expect(written.readUInt32BE(4)).toBe(4)
+  })
+
+  it('sendClipboard：未就绪 / viewOnly / clipboardShare=false 都拒绝且不写 socket', () => {
+    const notReady = setup()
+    const s1 = notReady.manager.connect(notReady.connection)
+    const r1 = notReady.manager.sendClipboard(s1.sessionId, 'x')
+    expect(r1.sent).toBe(false)
+    expect(r1.ignored).toContain('未就绪')
+
+    const viewOnly = setup({ viewOnly: true })
+    const s2 = viewOnly.manager.connect(viewOnly.connection)
+    driveHandshake(viewOnly.sockets[0] as FakeSocket)
+    expect(viewOnly.manager.sendClipboard(s2.sessionId, 'x')).toEqual({
+      sent: false,
+      ignored: 'viewOnly',
+    })
+
+    const noShare = setup({ clipboardShare: false })
+    const s3 = noShare.manager.connect(noShare.connection)
+    const socket = noShare.sockets[0] as FakeSocket
+    driveHandshake(socket)
+    socket.written.length = 0
+    expect(noShare.manager.sendClipboard(s3.sessionId, 'x')).toEqual({
+      sent: false,
+      ignored: 'clipboardShare-disabled',
+    })
+    expect(socket.written).toHaveLength(0)
   })
 
   it('协议级错误（不支持的编码）→ VNC_ERROR + failed', () => {

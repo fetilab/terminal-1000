@@ -233,6 +233,12 @@ const SPECS: Record<ProtocolKind, SectionSpec[]> = {
           hint: '开启后本机不会向远端发送任何键鼠事件 —— 适合旁观排障',
         },
         { path: 'shared', label: '允许多客户端共享同一会话', kind: 'switch' },
+        {
+          path: 'clipboardShare',
+          label: '共享剪贴板（文本）',
+          kind: 'switch',
+          hint: '双向同步本机与远端剪贴板文本；关闭后不自动同步（仍可手动取回）',
+        },
         { path: 'scaleViewport', label: '缩放视口', kind: 'switch' },
         { path: 'clipViewport', label: '裁剪视口', kind: 'switch' },
       ],
@@ -366,6 +372,7 @@ function draftFrom(kind: ProtocolKind, existing: UiConnection | undefined): Draf
     }
     if (kind === 'vnc') {
       assignPath(d, 'authType', 'vnc-password')
+      assignPath(d, 'clipboardShare', true)
       assignPath(d, 'scaleViewport', true)
       assignPath(d, 'qualityLevel', 6)
       assignPath(d, 'compressionLevel', 2)
@@ -411,6 +418,7 @@ function draftFrom(kind: ProtocolKind, existing: UiConnection | undefined): Draf
   if (kind === 'vnc') {
     d.authType = conn.authType ?? 'vnc-password'
     d.password = conn.password ?? ''
+    d.clipboardShare = conn.clipboardShare ?? true
     d.viewOnly = conn.viewOnly ?? false
     d.shared = conn.shared ?? false
     d.scaleViewport = conn.scaleViewport ?? true
@@ -644,6 +652,7 @@ export default function ProtocolForm({ kind, existingId }: ProtocolFormProps): R
         password: String(draft.password ?? '') || undefined,
         viewOnly: draft.viewOnly === true,
         shared: draft.shared === true,
+        clipboardShare: draft.clipboardShare !== false,
         scaleViewport: draft.scaleViewport === true,
         clipViewport: draft.clipViewport === true,
         qualityLevel: num(draft.qualityLevel) ?? 6,

@@ -526,8 +526,9 @@ export function decodePlanar(
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(width * height * 4)
   if (width <= 0 || height <= 0 || src.length === 0) return out
-  // 默认全不透明：桌面位图的 alpha 通常是 0，直接用会整块"透明"看不见
-  for (let i = 3; i < out.length; i += 4) out[i] = 0xff
+  // 默认全不透明：桌面位图的 alpha 通常是 0，直接用会整块"透明"看不见。
+  // 用 Uint32 整体填入 0xFF000000：planar 解码只会覆盖每个像素的 RGB 三个字节。
+  new Uint32Array(out.buffer).fill(0xff000000)
 
   const header = src[0] ?? 0
   const cll = header & 0x07
@@ -623,6 +624,7 @@ function decodePlaneRleInto(
   {
     let x = 0
     let pixel = 0
+    let outPos = ch
     while (x < width) {
       const c = planarCtrl(src, pos)
       pos = c.next
@@ -631,11 +633,13 @@ function decodePlaneRleInto(
       for (let i = 0; i < c.cRaw; i += 1) {
         pixel = src[pos] ?? 0
         pos += 1
-        out[(0 * width + x) * 4 + ch] = pixel
+        out[outPos] = pixel
+        outPos += 4
         x += 1
       }
       for (let i = 0; i < c.nRun; i += 1) {
-        out[(0 * width + x) * 4 + ch] = pixel
+        out[outPos] = pixel
+        outPos += 4
         x += 1
       }
     }
@@ -645,6 +649,8 @@ function decodePlaneRleInto(
   for (let y = 1; y < height; y += 1) {
     let x = 0
     let delta = 0
+    let outPos = y * rowBytes + ch
+    let prevPos = outPos - rowBytes
     while (x < width) {
       const c = planarCtrl(src, pos)
       pos = c.next
@@ -656,13 +662,17 @@ function decodePlaneRleInto(
         // zigzag：最低位是符号位
         delta = dv >> 1
         if ((dv & 1) !== 0) delta = ~delta & 0xff
-        const prev = out[((y - 1) * width + x) * 4 + ch] ?? 0
-        out[(y * width + x) * 4 + ch] = (prev + delta) & 0xff
+        const prev = out[prevPos] ?? 0
+        out[outPos] = (prev + delta) & 0xff
+        prevPos += 4
+        outPos += 4
         x += 1
       }
       for (let i = 0; i < c.nRun; i += 1) {
-        const prev = out[((y - 1) * width + x) * 4 + ch] ?? 0
-        out[(y * width + x) * 4 + ch] = (prev + delta) & 0xff
+        const prev = out[prevPos] ?? 0
+        out[outPos] = (prev + delta) & 0xff
+        prevPos += 4
+        outPos += 4
         x += 1
       }
     }
@@ -689,6 +699,29 @@ export function expandToRgba(
   flipVertical = false,
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(width * height * 4)
+  if (width <= 0 || height <= 0) return out
+
+  // 热路径：32/24 bpp 用 Uint32Array 整像素写入，避免逐通道 switch 和函数调用。
+  // 输出内存序为 R,G,B,A，小端 word = A<<24 | B<<16 | G<<8 | R。
+  if (bpp === 32 || bpp === 24) {
+    const srcStride = bpp === 32 ? 4 : 3
+    const out32 = new Uint32Array(out.buffer)
+    for (let row = 0; row < height; row += 1) {
+      const y = flipVertical ? height - 1 - row : row
+      let si = row * width * srcStride
+      let di = y * width
+      for (let x = 0; x < width; x += 1) {
+        const b = raw[si] ?? 0
+        const g = raw[si + 1] ?? 0
+        const r = raw[si + 2] ?? 0
+        out32[di] = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0
+        si += srcStride
+        di += 1
+      }
+    }
+    return out
+  }
+
   const pal = (i: number, ch: number): number => {
     if (!palette || palette.length < 3) return i & 0xff
     const o = i * 3

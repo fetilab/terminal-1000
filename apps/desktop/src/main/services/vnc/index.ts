@@ -200,10 +200,21 @@ export class VncManager {
     return { sent: true }
   }
 
-  /** 把本地剪贴板发给远端（UI 主动调用；不在 Actions.vnc 里，先作为能力暴露） */
-  sendClipboard(sessionId: string, text: string): { sent: boolean } {
+  /**
+   * 把本地剪贴板发给远端。
+   *
+   * viewOnly 只限制键鼠输入，但剪贴板也是输入通道，同样不发；
+   * clipboardShare === false 表示用户关闭了该连接的剪贴板共享。
+   */
+  sendClipboard(sessionId: string, text: string): { sent: boolean; ignored?: string } {
     const session = this.require(sessionId)
-    if (session.connection.viewOnly === true) return { sent: false }
+    if (session.connection.viewOnly === true) return { sent: false, ignored: 'viewOnly' }
+    if (session.connection.clipboardShare === false) {
+      return { sent: false, ignored: 'clipboardShare-disabled' }
+    }
+    if (session.state !== 'ready') {
+      return { sent: false, ignored: `会话未就绪（${session.state}）` }
+    }
     session.protocol.sendClientCutText(text)
     this.flush(session)
     return { sent: true }
@@ -294,6 +305,7 @@ export class VncManager {
         this.sink.bell(session.sessionId)
         break
       case 'clipboard':
+        if (session.connection.clipboardShare === false) break
         this.sink.clipboard(session.sessionId, event.text)
         break
       case 'error':
@@ -362,6 +374,7 @@ const vncConnectionSchema = z
     password: z.string().optional(),
     viewOnly: z.boolean().optional(),
     shared: z.boolean().optional(),
+    clipboardShare: z.boolean().optional(),
     scaleViewport: z.boolean().optional(),
     clipViewport: z.boolean().optional(),
     qualityLevel: z.number().int().min(0).max(9).optional(),
@@ -384,6 +397,12 @@ const keySchema = z.object({
   down: z.boolean(),
   /** X11 keysym */
   keysym: z.number().int().min(0),
+})
+
+const clipboardSchema = z.object({
+  sessionId: z.string().min(1),
+  /** 文本上限与 clipboard 域一致，防止一个超大字符串把 IPC 打爆 */
+  text: z.string().max(8 * 1024 * 1024),
 })
 
 /**
@@ -462,5 +481,10 @@ export const vncHandlers: Record<string, IpcHandler> = {
   sendKey: (payload, ctx) => {
     const { sessionId, down, keysym } = parseInput(keySchema, payload)
     return getManager(ctx).sendKey(sessionId, down, keysym)
+  },
+
+  sendClipboard: (payload, ctx) => {
+    const { sessionId, text } = parseInput(clipboardSchema, payload)
+    return getManager(ctx).sendClipboard(sessionId, text)
   },
 }

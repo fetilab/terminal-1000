@@ -275,7 +275,7 @@ describe('VNC 端到端（进程内 RFB 服务端夹具，默认运行）', () =
     expect(requested.bigEndian).toBe(false)
     expect(requested.trueColour).toBe(true)
     expect([requested.redMax, requested.greenMax, requested.blueMax]).toEqual([255, 255, 255])
-    expect([requested.redShift, requested.greenShift, requested.blueShift]).toEqual([16, 8, 0])
+    expect([requested.redShift, requested.greenShift, requested.blueShift]).toEqual([0, 8, 16])
 
     const first = h.frames[0]!
     const rect = first.rects[0]!
@@ -396,7 +396,10 @@ describe('VNC 端到端（进程内 RFB 服务端夹具，默认运行）', () =
 
     expect(h.manager.sendPointer(h.sessionId, 1, 5, 5)).toEqual({ sent: false, ignored: 'viewOnly' })
     expect(h.manager.sendKey(h.sessionId, true, 0x41)).toEqual({ sent: false, ignored: 'viewOnly' })
-    expect(h.manager.sendClipboard(h.sessionId, '不应发出')).toEqual({ sent: false })
+    expect(h.manager.sendClipboard(h.sessionId, '不应发出')).toEqual({
+      sent: false,
+      ignored: 'viewOnly',
+    })
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(fixture.pointerEvents).toEqual([])
     expect(fixture.keyEvents).toEqual([])

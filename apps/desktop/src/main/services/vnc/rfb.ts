@@ -12,7 +12,7 @@
  * - 版本协商（3.8；同时兼容 3.7 的安全类型列表与 3.3 的 4 字节安全类型）
  * - 安全类型：None / VNC Authentication（DES，**每字节位序反转**）
  * - ClientInit（shared 标志）→ ServerInit（宽高 + 像素格式 + 桌面名）
- * - 像素格式：统一请求 32bpp true colour（redShift16/greenShift8/blueShift0）；
+ * - 像素格式：统一请求 32bpp true colour（redShift0/greenShift8/blueShift16，与 RGBA 字节序一致）
  *   服务端给别的格式时用 SetPixelFormat 请求转换，而不是自己解析各种古怪格式
  * - 编码：Raw / CopyRect / Hextile（解码）+ DesktopSize / LastRect 伪编码
  * - 输入：PointerEvent / KeyEvent（X11 keysym）/ ClientCutText
@@ -141,7 +141,7 @@ export interface RfbPixelFormat {
 
 /**
  * 我们统一请求的像素格式：32bpp / depth24 / 小端 / true colour，
- * 内存里就是 BGRA 字节序（值 = R<<16 | G<<8 | B）—— 渲染层可直接塞进 ImageData。
+ * 内存里就是 RGBA 字节序（值 = B<<16 | G<<8 | R，小端字节 R,G,B,pad），渲染层可直接塞进 ImageData。
  */
 export const PREFERRED_PIXEL_FORMAT: RfbPixelFormat = {
   bitsPerPixel: 32,
@@ -151,9 +151,9 @@ export const PREFERRED_PIXEL_FORMAT: RfbPixelFormat = {
   redMax: 255,
   greenMax: 255,
   blueMax: 255,
-  redShift: 16,
+  redShift: 0,
   greenShift: 8,
-  blueShift: 0,
+  blueShift: 16,
 }
 
 /** 每像素字节数（RFB 允许非整字节 bpp，向上取整） */
@@ -967,7 +967,9 @@ export class RfbProtocol {
       if (encoding === ENCODING_RAW) {
         const size = width * height * pixelSize(this.format)
         if (!reader.need(size)) return RfbProtocol.incomplete()
-        rects.push({ x, y, width, height, encoding, pixels: Buffer.from(reader.bytes(size)) })
+        // bytes() 是 subarray；manager 在同轮同步 dispatch 里立刻 base64 序列化，
+        // 不需要在协议层额外复制一整帧（大窗口下每帧省一次 MB 级拷贝）。
+        rects.push({ x, y, width, height, encoding, pixels: reader.bytes(size) })
         continue
       }
 
@@ -1138,6 +1140,9 @@ export function decodeHextile(
   height: number,
 ): Buffer | null {
   const px = pixelSize(format)
+  // 32bpp 是我们实际请求的格式：用 Uint32Array.fill 铺背景/子矩形，
+  // 避免原来逐像素 Buffer.copy（1280x800 首帧要调用上百万次）。
+  if (px === 4) return decodeHextile32(reader, width, height)
   const out = Buffer.alloc(width * height * px)
   let background = Buffer.alloc(px)
   let foreground = Buffer.alloc(px)
@@ -1207,6 +1212,81 @@ export function decodeHextile(
             if (px_x >= tileX + tileWidth || px_y >= tileY + tileHeight) continue
             colour.copy(out, (px_y * width + px_x) * px)
           }
+        }
+      }
+    }
+  }
+  return out
+}
+
+/** Hextile 32bpp 快速路径（little-endian 像素直接按 32-bit 填充） */
+function decodeHextile32(reader: RfbByteReader, width: number, height: number): Buffer | null {
+  const out = Buffer.alloc(width * height * 4)
+  const out32 = new Uint32Array(out.buffer, out.byteOffset, width * height)
+  let background = 0
+  let foreground = 0
+
+  for (let tileY = 0; tileY < height; tileY += HEXTILE_TILE) {
+    const tileHeight = Math.min(HEXTILE_TILE, height - tileY)
+    for (let tileX = 0; tileX < width; tileX += HEXTILE_TILE) {
+      const tileWidth = Math.min(HEXTILE_TILE, width - tileX)
+      if (!reader.need(1)) return null
+      const subencoding = reader.u8()
+
+      if ((subencoding & RAW_TILE) !== 0) {
+        const size = tileWidth * tileHeight * 4
+        if (!reader.need(size)) return null
+        const raw = reader.bytes(size)
+        for (let row = 0; row < tileHeight; row += 1) {
+          raw.copy(
+            out,
+            ((tileY + row) * width + tileX) * 4,
+            row * tileWidth * 4,
+            (row + 1) * tileWidth * 4,
+          )
+        }
+        continue
+      }
+
+      if ((subencoding & BG_SPECIFIED) !== 0) {
+        if (!reader.need(4)) return null
+        background = reader.bytes(4).readUInt32LE(0)
+      }
+      if ((subencoding & FG_SPECIFIED) !== 0) {
+        if (!reader.need(4)) return null
+        foreground = reader.bytes(4).readUInt32LE(0)
+      }
+
+      for (let row = 0; row < tileHeight; row += 1) {
+        const start = (tileY + row) * width + tileX
+        out32.fill(background, start, start + tileWidth)
+      }
+      if ((subencoding & ANY_SUBRECTS) === 0) continue
+
+      if (!reader.need(1)) return null
+      const subrectCount = reader.u8()
+      for (let s = 0; s < subrectCount; s += 1) {
+        let colour = foreground
+        if ((subencoding & SUBRECTS_COLOURED) !== 0) {
+          if (!reader.need(4)) return null
+          colour = reader.bytes(4).readUInt32LE(0)
+        }
+        if (!reader.need(2)) return null
+        const xy = reader.u8()
+        const wh = reader.u8()
+        const subX = (xy >> 4) & 0x0f
+        const subY = xy & 0x0f
+        const subWidth = ((wh >> 4) & 0x0f) + 1
+        const subHeight = (wh & 0x0f) + 1
+
+        const startX = tileX + subX
+        const endX = Math.min(startX + subWidth, tileX + tileWidth)
+        if (endX <= startX) continue
+        for (let row = 0; row < subHeight; row += 1) {
+          const py = tileY + subY + row
+          if (py >= tileY + tileHeight) continue
+          const start = py * width + startX
+          out32.fill(colour, start, start + (endX - startX))
         }
       }
     }
