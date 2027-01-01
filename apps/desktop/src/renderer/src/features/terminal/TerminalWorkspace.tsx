@@ -494,6 +494,7 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
                       width={(conn as RdpConnection | undefined)?.width ?? 1280}
                       height={(conn as RdpConnection | undefined)?.height ?? 800}
                       clipboardShare={(conn as RdpConnection | undefined)?.clipboardShare !== false}
+                      storeState={tab.state === 'idle' ? undefined : tab.state}
                       {...(tab.message === undefined ? {} : { errorMessage: tab.message })}
                     />
                   ) : tab.kind === 'tunnel' && conn ? (

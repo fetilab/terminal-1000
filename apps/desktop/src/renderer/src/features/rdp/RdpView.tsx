@@ -50,6 +50,8 @@ export interface RdpViewProps {
   height: number
   /** 是否启用与本地系统剪贴板的自动双向同步（关闭后仍可手动粘贴/取回） */
   clipboardShare: boolean
+  /** store 里 tab 的权威连接状态（初始 ready 事件可能早于本组件订阅） */
+  storeState?: ConnectionState
   /** 连接阶段的错误，原样展示 */
   errorMessage?: string
 }
@@ -68,6 +70,7 @@ export function RdpView({
   width,
   height,
   clipboardShare,
+  storeState,
   errorMessage,
 }: RdpViewProps): React.JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -88,6 +91,14 @@ export function RdpView({
 
   const ready = state === 'ready'
   useSessionClipboardSync({ kind: 'rdp', sessionId, enabled: clipboardShare, ready })
+
+  /** 首帧/统计/READY 兜底：握手很快时 RDP_STATE(ready) 可能在组件订阅前就发完了 */
+  const markReady = useCallback(() => {
+    setState((prev) => (prev === 'ready' ? prev : 'ready'))
+  }, [])
+  useEffect(() => {
+    if (storeState === 'ready') markReady()
+  }, [storeState, markReady])
 
   /** 帧命令每 rAF 都执行；统计数字按 ~4Hz 上屏，别每帧触发 React 重渲染 */
   const statsRef = useRef({ frames: 0, lastAt: 0 })
@@ -145,11 +156,13 @@ export function RdpView({
         }
         queueRef.current.push(...p.commands)
         if (rafRef.current === 0) rafRef.current = requestAnimationFrame(flush)
+        markReady()
       }),
       subscribe(Events.RDP_READY, (p) => {
         if (p.sessionId !== sessionId) return
         setSize({ w: p.width, h: p.height })
         rendererRef.current?.resize(p.width, p.height)
+        markReady()
       }),
       subscribe(Events.RDP_STATE, (p) => {
         if (p.sessionId !== sessionId) return
@@ -169,6 +182,7 @@ export function RdpView({
       subscribe(Events.RDP_STATS, (p) => {
         if (p.sessionId !== sessionId) return
         setStats({ frames: p.frames, fps: p.fps, kbps: p.kbps })
+        markReady()
       }),
       subscribe(Events.RDP_EXIT, (p) => {
         if (p.sessionId !== sessionId) return
@@ -179,7 +193,7 @@ export function RdpView({
     return () => {
       for (const off of offs) off()
     }
-  }, [sessionId, flush, clipboardShare])
+  }, [sessionId, flush, clipboardShare, markReady])
 
   /* ── 输入 ─────────────────────────────────────── */
 
