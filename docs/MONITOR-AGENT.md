@@ -3,9 +3,20 @@
 terminal-1000 的服务器监控支持 CPU（逐核）、内存、磁盘（分区级读写）、网络、进程、
 GPU（NVIDIA / AMD）。
 
+## 平台支持
+
+- **Linux**：推荐 Go 常驻代理；不可用时回退 POSIX shell 采集脚本（`collect.sh`）。
+- **Windows 服务器**（Windows 10 / Server 2016+，通过 OpenSSH 连接）：使用 PowerShell 采集脚本
+  （`collect.ps1`，仅依赖系统自带 `powershell.exe` 5.1+），不需要安装 Go 代理、Python 或任何第三方组件。
+  平台由 collector 首次采集时自动探测并缓存；脚本安装到 `%USERPROFILE%\\.t1000-monitor\\collect.ps1`，
+  版本记录在 `ps.version`（与 Linux 的 `VERSION` 互不冲突）。Windows 采集的指标来源：
+  `Win32_PerfFormattedData_*` 性能计数器、`Win32_OperatingSystem` / `Win32_Processor` /
+  `Win32_LogicalDisk` 等 CIM 类。首次采集稍慢（约 2~3 秒，含 CIM 冷启动），超时设为 15 秒。
+- **macOS 服务器**：不在支持范围。
+
 ## 两种采集通道
 
-- **常驻代理**（推荐）：连接成功后询问是否安装。代理是 **Go 语言实现的单文件静态可执行程序**
+- **常驻代理**（Linux 推荐）：连接成功后询问是否安装。代理是 **Go 语言实现的单文件静态可执行程序**
   （源码 `apps/desktop/agent/main.go`，`CGO_ENABLED=0` 交叉编译 linux/amd64 · arm64 · arm，
   随包压缩内置，**不依赖 Python、glibc 或任何运行时**），安装到远端
   `~/.t1000-monitor/t1000-agent`（约 5 MiB，权限 `700`）。

@@ -39,8 +39,9 @@
 
 ### 服务器监控
 - CPU（逐核）、内存、磁盘、网络、进程、GPU
-- **Go 单文件静态监控代理**（不依赖 Python/glibc），经 SSH 隧道访问，无需开放入站端口；
-  不可用时可回退 shell 脚本采集。详见 [docs/MONITOR-AGENT.md](docs/MONITOR-AGENT.md)
+- Linux 使用 **Go 单文件静态监控代理**（不依赖 Python/glibc），经 SSH 隧道访问，无需开放入站端口；
+  不可用时可回退 shell 脚本采集。Windows 服务器使用内置 **PowerShell 脚本**采集。
+  详见 [docs/MONITOR-AGENT.md](docs/MONITOR-AGENT.md)
 
 ### 扩展与效率
 - **AI 助手**（自带 API Key，OpenAI / Anthropic 兼容）：命令解释、生成、错误诊断与风险护栏
