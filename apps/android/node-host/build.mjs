@@ -51,8 +51,15 @@ const SHIM = join(HERE, 'src/shim/index.ts')
 
 const pkg = JSON.parse(readFileSync(join(HERE, 'package.json'), 'utf8'))
 
-/** 原生模块：必须由 NDK 针对目标 ABI 编译，不能打进 bundle */
-const NATIVE_EXTERNALS = ['cpu-features']
+/**
+ * 原生模块：必须由 NDK 针对目标 ABI 编译，不能打进 bundle。
+ *
+ * `*.node` 通配覆盖依赖包内自带的可选原生绑定（例如 ssh2 的
+ * `lib/protocol/crypto/build/Release/sshcrypto.node`）。这类 require 都在
+ * 依赖自己的 try/catch 里，缺了会自动走纯 JS 回退；如果 esbuild 试图解析
+ * 它们就会因为「没有 `.node` loader」直接构建失败。
+ */
+const NATIVE_EXTERNALS = ['cpu-features', '*.node']
 
 /**
  * `node-pty` 的替身：真正的 pty 在原生层（libt1000pty.so），
