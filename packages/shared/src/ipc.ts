@@ -12,7 +12,7 @@ import { z } from 'zod'
 /** 唯一的 IPC 通道名 */
 export const IPC_CHANNEL = 't1000' as const
 
-/** IPC 域（与主进程服务边界一一对应，见 ARCHITECTURE.md §3） */
+/** IPC 域（与主进程服务边界一一对应，见 docs/ARCHITECTURE.md §3） */
 export const IPC_DOMAINS = [
   'app',
   'store',

@@ -77,7 +77,7 @@
 ### 同步通道的安全模型（TLS）
 
 多端同步默认走**标准 TLS 1.2/1.3 加密通道**（Node 内置 `node:https` / `node:tls`，零 npm 依赖；
-详见 [docs/SYNC-SECURE-CHANNEL.md](docs/SYNC-SECURE-CHANNEL.md)），三条不变量：
+详见 [SYNC-SECURE-CHANNEL.md](SYNC-SECURE-CHANNEL.md)），三条不变量：
 
 1. **零知识**：数据在本机用「同步口令」加密后才上传；服务端被攻破也只是密文泄露，
    与备份文件被拿走同级。同步口令与服务端账号口令是两个独立的口令。
@@ -110,8 +110,8 @@ T1000_TLS_ENABLE=1 T1000_TLS_HOST=:: node src/index.js    # 再加 TLS 8788（�
 - 只依赖 Node ≥ 22，无 npm 依赖；数据落本地目录，账号/令牌/密文 blob 三类记录
 - TLS 首次启动用 openssl 自动生成自签证书（`<dataDir>/tls/cert.pem`、`key.pem`），
   启动日志打印证书指纹；也可随时用 `node server/src/tls/identity.js --fingerprint` 查看
-- 单机部署、反代、端口隔离、systemd 与指纹核对流程见 [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md)
-- 安全模型与威胁边界见 [docs/SYNC-SECURE-CHANNEL.md](docs/SYNC-SECURE-CHANNEL.md)
+- 单机部署、反代、端口隔离、systemd 与指纹核对流程见 [SELF-HOSTING.md](SELF-HOSTING.md)
+- 安全模型与威胁边界见 [SYNC-SECURE-CHANNEL.md](SYNC-SECURE-CHANNEL.md)
 
 ### 扩展
 - AI 助手（BYO-key，支持 OpenAI / Anthropic 兼容接口）
@@ -122,7 +122,7 @@ T1000_TLS_ENABLE=1 T1000_TLS_HOST=:: node src/index.js    # 再加 TLS 8788（�
 ### 外观与美化
 - 背景可播放：**纯色 / 图片 / 视频 / TS 脚本**
 - 三个内置脚本开箱即用：`matrix` 代码雨、`donut` 旋转甜甜圈、`snow` 下雪
-- 自带帧率上限与错误围栏；脚本在独立沙箱 Worker（OffscreenCanvas）中运行，无 DOM / IPC / 网络访问；脚本怎么写见 [docs/background-scripts.md](docs/background-scripts.md)
+- 自带帧率上限与错误围栏；脚本在独立沙箱 Worker（OffscreenCanvas）中运行，无 DOM / IPC / 网络访问；脚本怎么写见 [background-scripts.md](background-scripts.md)
 - 毛玻璃与透明度按**本软件的窗口分区**调节（不是通用模板）：
   - **背景**：壁纸自身不透明度 / 壁纸高斯模糊 / 背景遮罩（浅色盖白、深色盖黑）
   - **窗口区域**：主区域（终端 / 文件浏览 / 监控）、侧边栏（图标栏 + 会话列表）
@@ -138,7 +138,7 @@ T1000_TLS_ENABLE=1 T1000_TLS_HOST=:: node src/index.js    # 再加 TLS 8788（�
 
 ## 相关文档
 
-- [ARCHITECTURE.md](../ARCHITECTURE.md)
+- [ARCHITECTURE.md](ARCHITECTURE.md)
 - [DEVELOPMENT.md](DEVELOPMENT.md)
 - [TERMINAL-RENDERING.md](TERMINAL-RENDERING.md)
 - [MONITOR-AGENT.md](MONITOR-AGENT.md)

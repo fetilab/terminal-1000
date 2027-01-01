@@ -1,8 +1,7 @@
 # 开发、构建与打包
 
 本文档收录 terminal-1000 的开发环境、测试、打包、目录结构与数据存放位置。
-项目整体分层与 IPC 契约见 [ARCHITECTURE.md](../ARCHITECTURE.md)；Linux 打包的
-rpm/pacman 环境细节与已知陷阱见 [HANDOFF.md](../HANDOFF.md)。
+项目整体分层与 IPC 契约见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 技术栈
 
@@ -27,7 +26,7 @@ terminal-1000/
 ```
 
 构建产物 `out/`、`release/` 与依赖 `node_modules/` 不入库。更细的分层与模块边界见
-[ARCHITECTURE.md](../ARCHITECTURE.md)。
+[ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 开发
 
@@ -79,7 +78,7 @@ pnpm exec electron-builder --win nsis -c.win.signAndEditExecutable=true -c.win.i
 > 原生二进制过滤在 `electron-builder.yml` 按 `linux.files` / `win.files` 分平台配置 ——
 > 改动过滤规则时务必两段同步检查，否则包里会缺 `.node` 文件、应用启动即崩。
 > 注意 rpm 构建依赖 fpm 1.9.3，它与 rpm ≥ 4.20 的 rpmbuild 不兼容，
-> 需要把 `rpmbuild` 钉在 4.x 旧版（本机的垫片方案见 HANDOFF.md）。
+> 需要把 `rpmbuild` 钉在 4.x 旧版（例如把旧版 `rpmbuild` 包装成垫片脚本拦截版本检测）。
 >
 > 全部产物输出在 `apps/desktop/release/`。
 

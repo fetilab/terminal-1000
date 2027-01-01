@@ -5,7 +5,7 @@
 最后更新：2026-11-28
 
 > 仓库提交：`51076f1 fix(rdp): 虚拟通道缺 CHANNEL_PDU_HEADER、DVC 能力集多写 4 字节…`
-> 上一版整体交接见仓库根目录 `HANDOFF.md`（项目级），本文件只讲 RDP。
+> 本文件只讲 RDP 协议栈；项目全貌见 [README](../README.md)。
 
 ---
 

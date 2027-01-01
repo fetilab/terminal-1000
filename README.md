@@ -61,6 +61,14 @@
 - 背景支持纯色 / 图片 / 视频 / TS 脚本（内置 `matrix`、`donut`、`snow`）
 - 毛玻璃、区域透明度与界面缩放分区调节；详见 [docs/APPEARANCE.md](docs/APPEARANCE.md)
 
+## 自建同步后端
+
+不想把同步数据交给第三方云？**部署手册：[docs/SELF-HOSTING.md](docs/SELF-HOSTING.md)**
+
+同步后端零 npm 依赖，一台装有 Node ≥ 22 的机器 5 分钟即可跑起来：
+TLS 加密端口公网直连（无需域名与 CA 证书，客户端钉扎证书指纹）、服务端只存密文（零知识）、
+systemd 常驻。部署、防火墙、备份回滚与故障排查见完整指南。
+
 ## 下载与安装
 
 全部安装包在本仓库的 [Releases](https://github.com/fetilab/terminal-1000/releases) 提供，
@@ -101,7 +109,7 @@ terminal-1000 是一个**独立实现**的开源项目。它**不是**任何商�
 
 | 文档 | 内容 |
 | --- | --- |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | 进程边界、IPC 契约、服务分层 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 进程边界、IPC 契约、服务分层 |
 | [docs/FEATURES.md](docs/FEATURES.md) | 完整功能清单（详细版） |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | 开发、类型检查、整机验收、打包、目录结构、数据位置 |
 | [docs/TERMINAL-RENDERING.md](docs/TERMINAL-RENDERING.md) | 终端渲染内核（kitty）实现细节 |
@@ -113,10 +121,10 @@ terminal-1000 是一个**独立实现**的开源项目。它**不是**任何商�
 | [docs/ANDROID.md](docs/ANDROID.md) | Android 平板版说明 |
 | [docs/PERFORMANCE-GOALS.md](docs/PERFORMANCE-GOALS.md) | 性能目标 |
 | [docs/RDP-HANDOFF.md](docs/RDP-HANDOFF.md) | RDP 协议栈开发记录 |
-| [SECURITY.md](SECURITY.md) | 安全模型、已知边界与漏洞报告 |
-| [CHANGELOG.md](CHANGELOG.md) | 变更记录 |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | 贡献指南 |
-| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | 行为准则 |
+| [docs/SECURITY.md](docs/SECURITY.md) | 安全模型、已知边界与漏洞报告 |
+| [docs/CHANGELOG.md](docs/CHANGELOG.md) | 变更记录 |
+| [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) | 贡献指南 |
+| [docs/CODE_OF_CONDUCT.md](docs/CODE_OF_CONDUCT.md) | 行为准则 |
 
 ## 贡献
 
@@ -125,7 +133,7 @@ terminal-1000 是一个**独立实现**的开源项目。它**不是**任何商�
 1. `pnpm typecheck` 与 `pnpm test` 通过
 2. 新增功能附带测试或可复现的验证步骤
 3. **不要**引入任何第三方的专有代码、二进制或未明确许可的语料资源
-4. 新文件使用项目的许可证头（见 [CONTRIBUTING.md](CONTRIBUTING.md)）
+4. 新文件使用项目的许可证头（见 [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)）
 5. 修复类提交在信息里写清「现象 → 根因」
 
 所有贡献默认以 GPL-3.0 授权。
