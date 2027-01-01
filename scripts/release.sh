@@ -139,7 +139,9 @@ git_iso push "https://x-access-token:$GITHUB_TOKEN@github.com/$REPO.git" "$TAG" 
   || die "推送 tag 失败"
 
 # ── 2. 建 Release（已存在就复用）────────────────────────────────────────
-notes=$(sed -n "/^## \[$VERSION\]/,/^## \[/p" "$ROOT/CHANGELOG.md" | sed '$d')
+CHANGELOG_FILE="$ROOT/CHANGELOG.md"
+[ -f "$CHANGELOG_FILE" ] || CHANGELOG_FILE="$ROOT/docs/CHANGELOG.md"
+notes=$(sed -n "/^## \[$VERSION\]/,/^## \[/p" "$CHANGELOG_FILE" | sed '$d')
 if curl -sf "${auth[@]}" "$API/releases/tags/$TAG" >/dev/null; then
   say "Release $TAG 已存在，复用它"
 else

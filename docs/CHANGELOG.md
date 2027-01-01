@@ -7,6 +7,39 @@
 "修复了 X 的问题"。因为这个项目里有一批缺陷属于"看起来正常、实际从未生效"，
 把根因写下来，比写"已修复"对后来者有用得多。
 
+## [0.5.0] - 2027-01-01
+
+### 新增
+
+- **同步通道改用标准 TLS**（服务端与客户端）：移除自研 TSC/1 加密协议，服务端用
+  `node:https` 提供 TLS 8788 独立端口（首次启动自动生成自签证书，客户端 TOFU 钉扎证书
+  SHA-256 指纹），客户端 `probeServer`/`tlsRequest` 严格校验证书与钉扎，TLS 失败绝不回退
+  明文 HTTP；旧 `transport: 'tsc1'` 设置自动迁移，旧 pin 视为未钉扎。新增证书指纹查看命令
+  `node server/src/tls/identity.js --fingerprint`。
+- **动态背景脚本沙箱**：TS 脚本迁移到独立 Web Worker + OffscreenCanvas 执行，隔离 window /
+  document / preload / IPC / 网络（fetch/XHR/WebSocket/eval/new Function 等被禁用），
+  连续失败 30 次自动停机；没有主线程回退。
+- **本地终端性能监控**：本地 PTY 会话可用监控面板（本机 exec 采集脚本，走脚本模式），
+  打开本地终端即自动展开监控。
+- **Windows 服务器监控**：使用 PowerShell 采集脚本（`collect.ps1`，依赖系统自带 PowerShell 5.1+，
+  零第三方依赖），平台自动探测并缓存；Windows 跳过 Go 代理，命令用 `-EncodedCommand` 分片
+  下发，版本文件 `ps.version` 与 Linux 的 `VERSION` 独立共存。
+- **README 改版与文档重整**：README 增加真实界面截图与文档索引，技术细节移入 `docs/`
+  （DEVELOPMENT、TERMINAL-RENDERING、MONITOR-AGENT、APPEARANCE、FEATURES 等）；
+  根目录仅保留 README.md，其余文档移入 `docs/`，删除临时交接文档 HANDOFF.md。
+
+### 修复
+
+- **验收脚本污染真实用户数据目录**：`acceptance.mjs` 之前没有设置 `T1000_TEST_HOOK=1`，
+  会读写真实 `~/.config/terminal-1000`；现在验收使用一次性隔离目录。
+- **清理废弃的 Python 监控代理源码**：`monitor/agent-source.ts` 中已无人引用的
+  Python 3 代理代码（约 776 行）删除，只保留与 Go 代理一致的路径/版本常量与注释。
+
+### 变更
+
+- 文档：自建同步后端指南（`docs/SELF-HOSTING.md`）按 TLS 直连路线重写，补齐部署、
+  systemd、防火墙、反代、客户端指纹钉扎、备份回滚与故障排查。
+
 ## [0.4.0] - 2026-12-24
 
 ### 修复
