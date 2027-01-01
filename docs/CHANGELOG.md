@@ -7,6 +7,18 @@
 "修复了 X 的问题"。因为这个项目里有一批缺陷属于"看起来正常、实际从未生效"，
 把根因写下来，比写"已修复"对后来者有用得多。
 
+## [0.5.8] - 2027-01-01
+
+### 修复
+
+**VNC 滚轮不可用**：新增 `vnc.sendWheel` IPC 与处理；按 RFB 约定把滚轮编码成
+PointerEvent 的 button4(bit3=8)/button5(bit4=16) 并连发“按下 + 释放”。VncViewer 用
+非被动原生 wheel 监听阻止外层滚动后转交远端，兼容 viewOnly 门控。
+
+**RDP 自适应缩放与 VNC 不一致**：RDP fit 模式由仅缩小（maxWidth/maxHeight）改为与
+VNC 默认 scaleViewport 一致的 `width:100%; height:auto` 等比缩放（支持放大/缩小），
+并给 `.rdp-stage` 加 pixelated 像素化渲染。
+
 ## [0.5.7] - 2027-01-01
 
 ### 修复
