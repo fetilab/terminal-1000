@@ -23,7 +23,13 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Events, type ConnectionState } from '@t1000/shared'
+import {
+  Events,
+  VNC_ENCODING_HEXTILE,
+  VNC_ENCODING_RAW,
+  decodeHextileRgbaInto,
+  type ConnectionState,
+} from '@t1000/shared'
 import { Badge, Banner, EmptyState } from '../../components/Feedback'
 import { Button, IconButton } from '../../components/Button'
 import { Icon } from '../../components/Icon'
@@ -41,7 +47,11 @@ interface FrameRect {
   y: number
   width: number
   height: number
-  pixels?: string
+  pixels?: string | Uint8Array
+  /** Electron 编码转发：矩形编码（Raw/Hextile） */
+  encoding?: number
+  /** Electron 编码转发：未解码的线缆矩形数据 */
+  data?: Uint8Array
   copyFrom?: { x: number; y: number }
 }
 
@@ -71,6 +81,13 @@ function base64ToBytes(b64: string): Uint8ClampedArray {
   return out
 }
 
+/** 帧像素统一转成可写的 RGBA 字节数组（桌面二进制帧 / Android 与测试的 base64 帧） */
+function frameBytes(data: string | Uint8Array): Uint8ClampedArray {
+  if (typeof data === 'string') return base64ToBytes(data)
+  // 复制一份：contextBridge 传过来的 typed array 可能被冻结，而且要原地补 alpha
+  return new Uint8ClampedArray(data)
+}
+
 /** 把 padding 字节补成不透明 alpha（RGBA 字节序已由 PREFERRED_PIXEL_FORMAT 对齐） */
 function ensureOpaque(bytes: Uint8ClampedArray): void {
   if (bytes.length % 4 === 0 && bytes.byteOffset % 4 === 0) {
@@ -79,6 +96,41 @@ function ensureOpaque(bytes: Uint8ClampedArray): void {
     return
   }
   for (let i = 3; i < bytes.length; i += 4) bytes[i] = 255
+}
+
+/**
+ * 判断一帧是否自包含地覆盖了整个画面（所有矩形都是像素数据、无 CopyRect、无重叠漏铺）。
+ *
+ * 服务器出帧可能快于显示器 rAF（例如 120fps 源 + 60Hz 屏）：如果后续帧已经完整重画整屏，
+ * 队列里更早的帧结果必然被覆盖，可以直接丢掉，避免在 rAF 里解码 3~4 个全屏帧。
+ */
+function coversWholeFrame(
+  rects: FrameRect[],
+  fw: number,
+  fh: number,
+  coverageRef: { current: Uint16Array | null },
+): boolean {
+  if (fw <= 0 || fh <= 0 || rects.length === 0) return false
+  let coverage = coverageRef.current
+  if (!coverage || coverage.length < fh) {
+    coverage = new Uint16Array(fh)
+    coverageRef.current = coverage
+  }
+  coverage.fill(0, 0, fh)
+  for (const r of rects) {
+    if (r.copyFrom || (!r.data && !r.pixels)) return false
+    if (r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0) return false
+    if (r.x + r.width > fw || r.y + r.height > fh) return false
+    for (let y = r.y; y < r.y + r.height; y += 1) {
+      const c = (coverage[y] ?? 0) + r.width
+      if (c > fw) return false
+      coverage[y] = c
+    }
+  }
+  for (let y = 0; y < fh; y += 1) {
+    if (coverage[y] !== fw) return false
+  }
+  return true
 }
 
 /* ── X11 keysym ───────────────────────────────── */
@@ -169,15 +221,18 @@ export function VncViewer({
   const sizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 })
   /** 待绘制队列：事件只入队，rAF 里一次性画完 */
   const queueRef = useRef<FrameRect[]>([])
+  /** 按尺寸复用 ImageData，避免每帧整屏 new 一块 4MB 缓冲 */
+  const imagePoolRef = useRef(new Map<string, ImageData>())
+  const coverageRef = useRef<Uint16Array | null>(null)
   const rafRef = useRef(0)
 
   const [state, setState] = useState<ConnectionState>('connecting')
   const [message, setMessage] = useState<string | null>(null)
   const [size, setSize] = useState<{ w: number; h: number } | null>(null)
-  const [stats, setStats] = useState({ frames: 0, rects: 0 })
+  const [stats, setStats] = useState({ frames: 0, rects: 0, fps: 0 })
   const [clipboard, setClipboard] = useState<string | null>(null)
   /** 统计上屏节流：每帧 setState 会把整块工具栏重渲染，必须按 ~4Hz 合并 */
-  const statsRef = useRef({ frames: 0, rects: 0, lastAt: 0 })
+  const statsRef = useRef({ frames: 0, rects: 0, lastAt: 0, lastFrames: 0 })
 
   const bellMode = useStoreShallow((s) => ({ bell: s.bellMode })).bell
 
@@ -191,16 +246,41 @@ export function VncViewer({
     if (!ctx || !canvas || rects.length === 0) return
     queueRef.current = []
 
+    const imageFor = (w: number, h: number): ImageData => {
+      const key = `${String(w)}x${String(h)}`
+      let img = imagePoolRef.current.get(key)
+      if (!img) {
+        img = ctx.createImageData(w, h)
+        if (imagePoolRef.current.size >= 32) imagePoolRef.current.clear()
+        imagePoolRef.current.set(key, img)
+      }
+      return img
+    }
+
     let drawn = 0
     for (const r of rects) {
       try {
-        if (r.pixels) {
-          const bytes = base64ToBytes(r.pixels)
+        if (r.data) {
+          if (r.encoding === VNC_ENCODING_HEXTILE) {
+            // 主进程只转发 Hextile 线缆字节，渲染层直接解码进复用的 ImageData
+            const img = imageFor(r.width, r.height)
+            decodeHextileRgbaInto(r.data, r.width, r.height, img.data)
+            ctx.putImageData(img, r.x, r.y)
+            drawn += 1
+          } else if (r.encoding === VNC_ENCODING_RAW) {
+            const bytes = new Uint8ClampedArray(r.data)
+            ensureOpaque(bytes)
+            const img = imageFor(r.width, r.height)
+            if (bytes.length !== img.data.length) throw new Error('VNC Raw 像素长度不匹配')
+            img.data.set(bytes)
+            ctx.putImageData(img, r.x, r.y)
+            drawn += 1
+          }
+        } else if (r.pixels) {
+          const bytes = frameBytes(r.pixels)
           ensureOpaque(bytes)
-          // 用 createImageData + set，而不是 new ImageData(bytes,...)：
-          // 后者在 TS 5.9 的 typed-array 泛型下类型不兼容（Uint8ClampedArray<ArrayBufferLike>），
-          // 而且 createImageData 由实现分配缓冲，也更贴近 2D 上下文的用法
-          const img = ctx.createImageData(r.width, r.height)
+          const img = imageFor(r.width, r.height)
+          if (bytes.length !== img.data.length) throw new Error('VNC 像素长度不匹配')
           img.data.set(bytes)
           ctx.putImageData(img, r.x, r.y)
           drawn += 1
@@ -224,18 +304,29 @@ export function VncViewer({
         // 单个矩形坏掉（尺寸不匹配/数据截断）不该整帧失败
       }
     }
-    statsRef.current.frames += 1
-    statsRef.current.rects += drawn
+    const s = statsRef.current
+    s.frames += 1
+    s.rects += drawn
     const now = performance.now()
-    if (now - statsRef.current.lastAt >= 250) {
-      statsRef.current.lastAt = now
-      setStats({ frames: statsRef.current.frames, rects: statsRef.current.rects })
+    if (s.lastAt === 0) {
+      s.lastAt = now
+      s.lastFrames = s.frames
+    } else if (now - s.lastAt >= 250) {
+      const fps = ((s.frames - s.lastFrames) * 1000) / (now - s.lastAt)
+      s.lastAt = now
+      s.lastFrames = s.frames
+      setStats({ frames: s.frames, rects: s.rects, fps: Math.round(fps * 10) / 10 })
     }
   }, [])
 
   const enqueue = useCallback(
-    (rects: FrameRect[]) => {
-      queueRef.current.push(...rects)
+    (rects: FrameRect[], fw: number, fh: number) => {
+      if (coversWholeFrame(rects, fw, fh, coverageRef)) {
+        // 新帧自包含整屏：之前排队但还没画的帧全被它覆盖，直接替换
+        queueRef.current = rects
+      } else {
+        queueRef.current.push(...rects)
+      }
       if (rafRef.current === 0) rafRef.current = requestAnimationFrame(flush)
     },
     [flush],
@@ -259,13 +350,14 @@ export function VncViewer({
         }
         setSize({ w: p.framebufferWidth, h: p.framebufferHeight })
       }
-      enqueue(p.rects ?? [])
+      enqueue(p.rects ?? [], p.framebufferWidth, p.framebufferHeight)
     })
   }, [sessionId, enqueue])
 
   useEffect(
     () => () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current)
+      imagePoolRef.current.clear()
     },
     [],
   )
@@ -383,7 +475,7 @@ export function VncViewer({
         {viewOnly ? <Badge tone="warn">只读（不回送键鼠）</Badge> : null}
         {size ? (
           <span className="term-toolbar__meta">
-            {size.w}×{size.h} · 已渲染 {stats.frames} 帧 / {stats.rects} 矩形
+            {size.w}×{size.h} · 已渲染 {stats.frames} 帧 · {stats.fps.toFixed(1)} fps / {stats.rects} 矩形
           </span>
         ) : null}
         <div className="t-toolbar__spacer" />

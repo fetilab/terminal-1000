@@ -460,6 +460,11 @@ export interface RfbRect {
   encoding: number
   /** Raw / Hextile：32bpp BGRA 像素（长度 = width*height*pixelSize） */
   pixels?: Buffer
+  /**
+   * Electron 转发模式：未解码的线缆矩形数据（Raw 或 Hextile）。
+   * 由渲染层解码，避免主进程做 4MB 像素展开 + IPC 拷贝。
+   */
+  data?: Buffer
   /** CopyRect：源矩形左上角 */
   copyFrom?: { x: number; y: number }
 }
@@ -526,6 +531,13 @@ export class RfbByteReader {
     return value
   }
 
+  /** 小端 32-bit（Hextile 像素/颜色读取用，避免每次 bytes(4) 建 subarray） */
+  u32le(): number {
+    const value = this.buf.readUInt32LE(this.offset)
+    this.offset += 4
+    return value
+  }
+
   bytes(length: number): Buffer {
     const out = this.buf.subarray(this.offset, this.offset + length)
     this.offset += length
@@ -534,6 +546,11 @@ export class RfbByteReader {
 
   skip(length: number): void {
     this.offset += length
+  }
+
+  /** 取从 start 到当前游标之间的切片（扫描器用来拿原始矩形字节） */
+  sliceFrom(start: number): Buffer {
+    return this.buf.subarray(start, this.offset)
   }
 }
 
@@ -553,6 +570,11 @@ export interface RfbProtocolOptions {
   compressionLevel?: number
   /** 期望的客户端编码列表（默认 CopyRect + Hextile + Raw） */
   encodings?: readonly number[]
+  /**
+   * true 时不在此处解码 Raw/Hextile，而是把线缆数据放进 rect.data 交给渲染层。
+   * 仅用于 Electron：主进程省掉每帧数百万像素的解码与跨进程拷贝。
+   */
+  forwardEncoded?: boolean
 }
 
 /** 解析结果类型 */
@@ -561,7 +583,13 @@ type ParseOutcome = 'ok' | 'need-more'
 export class RfbProtocol {
   // 显式标注为 Buffer（而不是让 TS 推断成 Buffer<ArrayBuffer>）：
   // subarray/concat 返回的是 Buffer<ArrayBufferLike>，推断型字段接不住
-  private buffer: Buffer = Buffer.alloc(0)
+  /**
+   * 接收缓冲：按容量增长复用，避免大帧被 TCP 拆成多块时每块都 Buffer.concat 拷贝整帧。
+   * readOffset..readEnd 是尚未解析的有效区间；读空后归零但保留容量。
+   */
+  private buffer: Buffer = Buffer.allocUnsafe(0)
+  private readOffset = 0
+  private readEnd = 0
   private phase: RfbPhase = 'version'
   private readonly outbox: Buffer[] = []
 
@@ -599,22 +627,56 @@ export class RfbProtocol {
    * 半截报文会留在内部缓冲里等下一个 chunk（不会误解析）。
    */
   feed(chunk: Buffer): RfbEvent[] {
-    if (chunk.length > 0) {
-      this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk])
-    }
+    this.appendChunk(chunk)
+    const view = this.buffer.subarray(0, this.readEnd)
     const events: RfbEvent[] = []
-    let consumed = 0
+    let consumed = this.readOffset
 
     while (this.phase !== 'closed') {
-      const reader = new RfbByteReader(this.buffer, consumed)
+      const reader = new RfbByteReader(view, consumed)
       const outcome = this.parseOne(reader, events)
       if (outcome === 'need-more') break
       if (reader.offset <= consumed) break // 防御：没有前进就退出，避免死循环
       consumed = reader.offset
     }
 
-    if (consumed > 0) this.buffer = this.buffer.subarray(consumed)
+    this.readOffset = consumed
+    if (this.readOffset >= this.readEnd) {
+      this.readOffset = 0
+      this.readEnd = 0
+    }
     return events
+  }
+
+  private appendChunk(chunk: Buffer): void {
+    if (chunk.length === 0) return
+    const remain = this.readEnd - this.readOffset
+    if (remain === 0) {
+      if (this.buffer.length >= chunk.length) {
+        chunk.copy(this.buffer, 0)
+        this.readOffset = 0
+        this.readEnd = chunk.length
+      } else {
+        this.buffer = chunk
+        this.readOffset = 0
+        this.readEnd = chunk.length
+      }
+      return
+    }
+    if (this.readOffset > 0) {
+      this.buffer.copy(this.buffer, 0, this.readOffset, this.readEnd)
+      this.readEnd = remain
+      this.readOffset = 0
+    }
+    const need = remain + chunk.length
+    if (this.buffer.length < need) {
+      const cap = Math.max(need, this.buffer.length * 2, 64 * 1024)
+      const next = Buffer.allocUnsafe(cap)
+      this.buffer.copy(next, 0, 0, this.readEnd)
+      this.buffer = next
+    }
+    chunk.copy(this.buffer, this.readEnd)
+    this.readEnd += chunk.length
   }
 
   // -------------------------------------------------------------- 客户端消息
@@ -967,9 +1029,13 @@ export class RfbProtocol {
       if (encoding === ENCODING_RAW) {
         const size = width * height * pixelSize(this.format)
         if (!reader.need(size)) return RfbProtocol.incomplete()
-        // bytes() 是 subarray；manager 在同轮同步 dispatch 里立刻 base64 序列化，
-        // 不需要在协议层额外复制一整帧（大窗口下每帧省一次 MB 级拷贝）。
-        rects.push({ x, y, width, height, encoding, pixels: reader.bytes(size) })
+        const raw = Buffer.from(reader.bytes(size))
+        if (this.options.forwardEncoded === true && pixelSize(this.format) === 4) {
+          rects.push({ x, y, width, height, encoding, data: raw })
+        } else {
+          // 事件可能被调用方保留到下一次 feed；接收缓冲会复用/覆盖，所以 Raw 必须复制。
+          rects.push({ x, y, width, height, encoding, pixels: raw })
+        }
         continue
       }
 
@@ -982,6 +1048,12 @@ export class RfbProtocol {
       }
 
       if (encoding === ENCODING_HEXTILE) {
+        if (this.options.forwardEncoded === true && pixelSize(this.format) === 4) {
+          const data = scanHextile(reader, this.format, width, height)
+          if (data === null) return RfbProtocol.incomplete()
+          rects.push({ x, y, width, height, encoding, data: Buffer.from(data) })
+          continue
+        }
         const decoded = decodeHextile(reader, this.format, width, height)
         if (decoded === null) return RfbProtocol.incomplete()
         rects.push({ x, y, width, height, encoding, pixels: decoded })
@@ -1250,11 +1322,11 @@ function decodeHextile32(reader: RfbByteReader, width: number, height: number): 
 
       if ((subencoding & BG_SPECIFIED) !== 0) {
         if (!reader.need(4)) return null
-        background = reader.bytes(4).readUInt32LE(0)
+        background = reader.u32le()
       }
       if ((subencoding & FG_SPECIFIED) !== 0) {
         if (!reader.need(4)) return null
-        foreground = reader.bytes(4).readUInt32LE(0)
+        foreground = reader.u32le()
       }
 
       for (let row = 0; row < tileHeight; row += 1) {
@@ -1269,7 +1341,7 @@ function decodeHextile32(reader: RfbByteReader, width: number, height: number): 
         let colour = foreground
         if ((subencoding & SUBRECTS_COLOURED) !== 0) {
           if (!reader.need(4)) return null
-          colour = reader.bytes(4).readUInt32LE(0)
+          colour = reader.u32le()
         }
         if (!reader.need(2)) return null
         const xy = reader.u8()
@@ -1292,4 +1364,54 @@ function decodeHextile32(reader: RfbByteReader, width: number, height: number): 
     }
   }
   return out
+}
+
+/**
+ * 只扫描 Hextile 矩形结构、不展开像素，返回线缆字节切片。
+ *
+ * 与 decodeHextile32 的读取顺序必须严格一致；这里只做长度/边界前进，
+ * 供 Electron 转发模式确定矩形在流里的结束位置。
+ */
+function scanHextile(
+  reader: RfbByteReader,
+  format: RfbPixelFormat,
+  width: number,
+  height: number,
+): Buffer | null {
+  const px = pixelSize(format)
+  const start = reader.offset
+  for (let tileY = 0; tileY < height; tileY += HEXTILE_TILE) {
+    const tileHeight = Math.min(HEXTILE_TILE, height - tileY)
+    for (let tileX = 0; tileX < width; tileX += HEXTILE_TILE) {
+      const tileWidth = Math.min(HEXTILE_TILE, width - tileX)
+      if (!reader.need(1)) return null
+      const subencoding = reader.u8()
+      if ((subencoding & RAW_TILE) !== 0) {
+        const size = tileWidth * tileHeight * px
+        if (!reader.need(size)) return null
+        reader.skip(size)
+        continue
+      }
+      if ((subencoding & BG_SPECIFIED) !== 0) {
+        if (!reader.need(px)) return null
+        reader.skip(px)
+      }
+      if ((subencoding & FG_SPECIFIED) !== 0) {
+        if (!reader.need(px)) return null
+        reader.skip(px)
+      }
+      if ((subencoding & ANY_SUBRECTS) === 0) continue
+      if (!reader.need(1)) return null
+      const subrectCount = reader.u8()
+      for (let s = 0; s < subrectCount; s += 1) {
+        if ((subencoding & SUBRECTS_COLOURED) !== 0) {
+          if (!reader.need(px)) return null
+          reader.skip(px)
+        }
+        if (!reader.need(2)) return null
+        reader.skip(2)
+      }
+    }
+  }
+  return reader.sliceFrom(start)
 }

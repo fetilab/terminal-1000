@@ -109,7 +109,10 @@ export function createWindow(options: CreateWindowOptions = {}): BrowserWindow {
   // 自动化验收模式（--t1000-testhook）：窗口**永不显示**。无头验收靠 CDP 截图。
   // 这不仅是观感问题——Electron 会无视 DISPLAY 环境变量把窗口开到用户真实屏幕上，
   // 测试期间反复打扰桌面，因此必须在源头禁止。
-  const headless = process.argv.includes('--t1000-testhook')
+  const testHook = process.argv.includes('--t1000-testhook')
+  // 自动化验收默认离屏；性能测量可用 T1000_TESTHOOK_VISIBLE=1 让测试窗口正常显示在 Xvfb 上，
+  // 这样 rAF 才按显示器刷新率跑，不会因 offscreen/隐藏窗口被节流。
+  const headless = testHook && process.env['T1000_TESTHOOK_VISIBLE'] !== '1'
 
   const win = new BrowserWindow({
     ...(saved?.x !== undefined && saved?.y !== undefined
@@ -128,14 +131,14 @@ export function createWindow(options: CreateWindowOptions = {}): BrowserWindow {
       sandbox: false,
       // 自动化验收钩子的开关通道：主进程命令行带 --t1000-testhook 时，
       // preload 会把它暴露给渲染层。默认不带，生产入口零暴露。
-      ...(process.argv.includes('--t1000-testhook') ? { additionalArguments: ['--t1000-testhook'] } : {}),
+      ...(testHook ? { additionalArguments: ['--t1000-testhook'] } : {}),
       contextIsolation: true,
       nodeIntegration: false,
       // 隐藏窗口也要持续绘制（无头验收的 CDP 截图依赖它）；后台节流交给应用自己判断
       backgroundThrottling: false,
       // 无头验收：离屏渲染——帧进 buffer 而不是任何屏幕，配合 show:false
       // 保证测试实例在哪个 display 上都不可见（CDP 截图走离屏帧）
-      ...(process.argv.includes('--t1000-testhook') ? { offscreen: true } : {}),
+      ...(headless ? { offscreen: true } : {}),
     },
   })
 

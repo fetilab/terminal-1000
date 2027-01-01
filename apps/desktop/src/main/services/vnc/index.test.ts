@@ -311,7 +311,10 @@ describe('VncManager：帧与输入', () => {
     expect(frame?.framebufferHeight).toBe(480)
     expect(frame?.rects).toHaveLength(1)
     expect(frame?.rects[0]).toMatchObject({ x: 10, y: 20, width: 2, height: 1 })
-    expect(Buffer.from(frame?.rects[0]?.pixels ?? '', 'base64')).toEqual(px)
+    const pixels = frame?.rects[0]?.pixels
+    expect(
+      typeof pixels === 'string' ? Buffer.from(pixels, 'base64') : Buffer.from(pixels ?? []),
+    ).toEqual(px)
   })
 
   it('CopyRect 帧 → copyFrom（无像素，搬运交给渲染层）', () => {

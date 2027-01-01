@@ -284,8 +284,16 @@ export interface EventPayloads {
       y: number
       width: number
       height: number
-      /** 32bpp little-endian BGRA 的 base64（redShift=16 / greenShift=8 / blueShift=0） */
-      pixels?: string
+      /**
+       * 32bpp little-endian RGBA（redShift=0 / greenShift=8 / blueShift=16）。
+       * 桌面 Electron 走结构化克隆的 Uint8Array（省掉 base64 编码/解码）；
+       * Android 与单测走 base64 字符串。
+       */
+      pixels?: string | Uint8Array
+      /** Electron 转发模式：Raw/Hextile 编码号 */
+      encoding?: number
+      /** Electron 转发模式：未解码的线缆矩形数据（Hextile/Raw） */
+      data?: Uint8Array
       /**
        * CopyRect：源矩形左上角。
        * 后端**不持有帧缓冲**，所以搬运必须由渲染层在自己画布上完成 ——

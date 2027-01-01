@@ -135,7 +135,10 @@ class RgbaCanvas {
         continue
       }
       if (rect.pixels === undefined) continue
-      const buf = Buffer.from(rect.pixels, 'base64')
+      const buf =
+        typeof rect.pixels === 'string'
+          ? Buffer.from(rect.pixels, 'base64')
+          : Buffer.from(rect.pixels)
       for (let row = 0; row < rect.height; row += 1) {
         for (let col = 0; col < rect.width; col += 1) {
           const s = (row * rect.width + col) * 4
@@ -279,7 +282,10 @@ describe('VNC 端到端（进程内 RFB 服务端夹具，默认运行）', () =
 
     const first = h.frames[0]!
     const rect = first.rects[0]!
-    expect(Buffer.from(rect.pixels ?? '', 'base64')).toHaveLength(32 * 24 * 4)
+    const px = rect.pixels
+    expect(
+      typeof px === 'string' ? Buffer.from(px, 'base64') : Buffer.from(px ?? []),
+    ).toHaveLength(32 * 24 * 4)
     const canvas = new RgbaCanvas(32, 24)
     canvas.applyFrame(first)
     expect(canvas.pixelAt(31, 23)).toEqual([0x20, 0x40, 0x80])

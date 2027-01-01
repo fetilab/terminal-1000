@@ -27,10 +27,22 @@
 
 - **RDP 位图解码**：32/24bpp 展开改用 Uint32Array 整像素写入；planar 解码用 Uint32 批量
   初始化 alpha，行内偏移增量计算；位图数据不再额外 Buffer 拷贝；渲染器按尺寸复用
-  ImageData；统计数字按 ~4Hz 节流上屏。同环境 xrdp 负载测试约 25.9 → 31.2 fps。
-- **VNC**：Hextile 32bpp 解码改为 Uint32Array.fill（替代逐像素 Buffer.copy）；Raw 帧
-  零拷贝传递；请求像素格式改为与 RGBA 对齐（redShift=0/greenShift=8/blueShift=16），
-  渲染层去掉整屏 B/R 换位并用 Uint32 alpha 补齐；统计节流。
+  ImageData；统计数字按 ~4Hz 节流上屏。
+- **RDP 帧率验证**：xrdp 0.10.1（xorgxrdp）服务端自身整屏更新约 25–34 次/秒（其单 capture
+  buffer 的已知限制，并非客户端瓶颈）；125Hz 全屏动画源下客户端主进程+解码实测可处理
+  174.7 帧事件/秒（解码约占 13% CPU）。真实 Electron 应用 + FreeRDP shadow 高帧率服务端
+  实测：主进程→渲染层 159.9 帧/秒，100Hz 显示器上渲染 rAF 满帧 100.2Hz，4 秒 16640 块
+  位图 putImageData 仅 44ms，画布采样颜色与 alpha 正确。
+- **VNC 跨进程与解码重构**：桌面 Electron 走二进制帧 IPC；主进程只扫描并转发 Hextile/Raw
+  线缆矩形，由渲染层用共享纯 JS 解码器直接解码进复用的 ImageData。xanim 全屏动画 4 秒内
+  跨进程数据从 843MB 降到 2.63MB，主进程处理 123.5 帧/秒仅占约 4% CPU；新增完整帧合并，
+  丢弃被后续整屏帧覆盖的排队帧；旧版 Node/Android base64 路径保持兼容。
+- **VNC 解码/渲染**：请求像素格式与 RGBA 对齐（redShift=0/greenShift=8/blueShift=16），
+  去掉整屏 B/R 换位；Hextile 32bpp 逐像素写入 + Uint32 alpha，避免逐像素 Buffer.copy；
+  接收缓冲按容量增长复用；渲染层按尺寸复用 ImageData、统计上屏按 ~4Hz 节流，并在工具栏
+  显示实时渲染 fps。真实 100Hz 显示器实测渲染约 95.8 帧/秒（rAF 100.5Hz）；无 vsync 上限
+  时渲染层 124.9 帧/秒。测试服务器 TigerVNC 的 FrameRate 调到 120，避免服务端默认 60
+  上限掩盖客户端能力。
 
 ## [0.5.1] - 2027-01-01
 

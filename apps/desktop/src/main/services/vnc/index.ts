@@ -27,17 +27,28 @@ import { AppError, parseInput } from '../../errors'
 import type { IpcContext, IpcHandler } from '../../ipc/router'
 import { RfbProtocol, type RfbEvent } from './rfb'
 
-/** RFB 一帧里的一个矩形（已转成 IPC 友好形状：像素走 base64） */
+/** RFB 一帧里的一个矩形（桌面 Electron 走 Uint8Array，Android/Node 走 base64） */
 export interface VncFrameRect {
   x: number
   y: number
   width: number
   height: number
-  /** 32bpp BGRA 的 base64；CopyRect 时缺省 */
-  pixels?: string
+  /** 32bpp RGBA 像素：Electron 下为 Uint8Array，Node/Android 下为 base64；CopyRect 时缺省 */
+  pixels?: string | Uint8Array
+  /** Electron 编码转发：矩形编码（Raw/Hextile） */
+  encoding?: number
+  /** Electron 编码转发：线缆矩形数据（未解码） */
+  data?: Uint8Array
   /** CopyRect：源左上角（渲染层在自己画布上搬） */
   copyFrom?: { x: number; y: number }
 }
+
+/**
+ * Electron 的 IPC 是结构化克隆，可以直接传 Uint8Array，省掉每帧 4MB RGBA 的
+ * base64 编码（主进程）+ base64 解码（渲染层）。Android node-host 的桥是 JSON，
+ * 所以仅在 Electron 主进程启用二进制；单测/Android 继续走 base64。
+ */
+const USE_BINARY_FRAME_IPC = typeof process.versions.electron === 'string'
 
 export interface VncFrame {
   framebufferWidth: number
@@ -133,6 +144,7 @@ export class VncManager {
       ...(connection.compressionLevel === undefined
         ? {}
         : { compressionLevel: connection.compressionLevel }),
+      forwardEncoded: USE_BINARY_FRAME_IPC,
     })
 
     const socket = this.createSocket({ host: connection.host, port: connection.port })
@@ -282,23 +294,36 @@ export class VncManager {
         this.sink.frame(session.sessionId, {
           framebufferWidth: event.framebufferWidth,
           framebufferHeight: event.framebufferHeight,
-          rects: event.rects.map((rect) =>
-            rect.pixels === undefined
-              ? {
-                  x: rect.x,
-                  y: rect.y,
-                  width: rect.width,
-                  height: rect.height,
-                  ...(rect.copyFrom === undefined ? {} : { copyFrom: rect.copyFrom }),
-                }
-              : {
-                  x: rect.x,
-                  y: rect.y,
-                  width: rect.width,
-                  height: rect.height,
-                  pixels: rect.pixels.toString('base64'),
-                },
-          ),
+          rects: event.rects.map((rect) => {
+            if (rect.data !== undefined) {
+              return {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                encoding: rect.encoding,
+                data: new Uint8Array(rect.data),
+              }
+            }
+            if (rect.pixels === undefined) {
+              return {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                ...(rect.copyFrom === undefined ? {} : { copyFrom: rect.copyFrom }),
+              }
+            }
+            return {
+              x: rect.x,
+              y: rect.y,
+              width: rect.width,
+              height: rect.height,
+              pixels: USE_BINARY_FRAME_IPC
+                ? new Uint8Array(rect.pixels)
+                : rect.pixels.toString('base64'),
+            }
+          }),
         })
         break
       case 'bell':

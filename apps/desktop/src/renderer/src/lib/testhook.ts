@@ -149,8 +149,10 @@ export interface T1000TestHook {
     name: string
     host: string
     port: number
-    username: string
+    username?: string
     password: string
+    kind?: ConnectionKind
+    [key: string]: unknown
   }): Promise<string>
   version: string
   getState(): ReturnType<typeof getState>
@@ -245,7 +247,14 @@ function install(): void {
     },
     connectTest: async (conn) => {
       const { invoke } = await import('./ipc')
-      const full = { ...conn, id: `test-${Date.now()}`, kind: 'ssh' as const, groupId: null }
+      const { kind: rawKind, ...rest } = conn
+      const kind = (rawKind ?? 'ssh') as ConnectionKind
+      const full = {
+        ...rest,
+        id: `test-${Date.now()}`,
+        kind,
+        ...(kind === 'vnc' ? { authType: rest.authType ?? 'vnc-password' } : {}),
+      }
       await invoke('store', 'saveConnection', full as never)
       await loadConnections(true)
       const { connectTo, getConnection } = await import('./store')

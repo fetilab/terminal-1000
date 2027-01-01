@@ -49,7 +49,8 @@ class Canvas {
         continue
       }
       if (!r.pixels) continue
-      const buf = Buffer.from(r.pixels, 'base64')
+          const buf =
+            typeof r.pixels === 'string' ? Buffer.from(r.pixels, 'base64') : Buffer.from(r.pixels)
       for (let row = 0; row < r.height; row++) {
         for (let col = 0; col < r.width; col++) {
           const s = (row * r.width + col) * 4
