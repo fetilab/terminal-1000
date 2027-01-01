@@ -42,7 +42,7 @@ import {
 } from '@t1000/shared'
 import { useCallback, useRef, useSyncExternalStore } from 'react'
 import { invoke, subscribe } from './ipc'
-import { aggregateConnectionState } from './connectionState'
+import { aggregateConnectionState, findReusableTab } from './connectionState'
 import { ensureUnlocked } from './vault'
 import { toast } from '../components/Toast'
 import { applyAppearance } from '../theme/appearance'
@@ -313,6 +313,8 @@ export interface AppState {
   noteStats: { all: number; favorites: number; trash: number; byFolder: Record<string, number> }
   /** 用户选择的主题（可能是 system） */
   theme: ThemeMode
+  /** 再次打开同一连接时的行为（来自 settings.app.reopenBehavior） */
+  reopenBehavior: 'new-tab' | 'focus-existing'
   /** 实际生效的主题（把 system 解析后的结果），用于给 xterm 等自绘区域选配色 */
   resolvedTheme: 'light' | 'dark'
 
@@ -461,6 +463,7 @@ const initialState: AppState = {
   noteSaving: false,
   noteStats: { all: 0, favorites: 0, trash: 0, byFolder: {} },
   theme: 'system',
+  reopenBehavior: 'new-tab',
   resolvedTheme: 'dark',
   connections: [],
   groups: [],
@@ -906,6 +909,11 @@ export function applyAiAssistantName(next: string): void {
   setState({ aiAssistantName: typeof next === 'string' && next.trim() ? next : '问问老菜' })
 }
 
+/** 设置面板改了 app.reopenBehavior 时同步进 store，下一次连接立即按新行为处理 */
+export function applyReopenBehavior(next: unknown): void {
+  setState({ reopenBehavior: next === 'focus-existing' ? 'focus-existing' : 'new-tab' })
+}
+
 /** 跟随系统主题变化（只在 theme === 'system' 时生效） */
 export function watchSystemTheme(): () => void {
   const mq = window.matchMedia('(prefers-color-scheme: light)')
@@ -928,6 +936,7 @@ export async function loadInitialSettings(): Promise<void> {
       {},
     )
     applyTheme(settings.app.theme)
+    applyReopenBehavior(settings.app.reopenBehavior)
     // 外观层（预设/背景图/透明度/缩放）在主题之后应用：它要对 data-theme 派生的令牌做覆盖
     applyAppearance(settings)
     setState({
@@ -1825,6 +1834,15 @@ export async function connectTo(connection: UiConnection): Promise<TerminalTab |
   // 另一个看日志）。这里不再按 connectionId 做幂等合并 —— 否则「连接」按钮与
   // 双击行永远只把焦点切回旧标签，用户无法对同一主机开第二个会话。
   // 仍需防止同一手势重复触发：按钮点击与行双击已由 ConnectionList 的 target 判定隔离。
+
+  // 设置允许改回「切到已有会话」（旧的单会话行为）：只有用户显式选择时才复用。
+  if (state.reopenBehavior === 'focus-existing') {
+    const alive = findReusableTab(state.tabs, connection.id)
+    if (alive) {
+      setState({ activeTabId: alive.tabId, view: 'console' })
+      return state.tabs.find((t) => t.tabId === alive.tabId) ?? null
+    }
+  }
 
   // 带机密的连接必须先解锁：重启后库是锁定态，连接列表里机密字段是掩码缓存，
   // 直接发起连接会把 `__LOCKED__` 当凭据喂给 ssh2（报 Cannot parse privateKey 等）。

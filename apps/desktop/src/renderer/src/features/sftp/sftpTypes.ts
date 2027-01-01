@@ -59,6 +59,16 @@ export function breadcrumbSegments(path: string): Array<{ label: string; path: s
   return out
 }
 
+/**
+ * 面包屑里当前段的**右侧**是否渲染分隔符。
+ *
+ * 根段标签本身就是 `/`：若它后面再画一个 `/`，路径会显示成 `//home/user`。
+ * 所以根段之后不画分隔符，只在后续段之间画（`/home/user`）。
+ */
+export function showBreadcrumbSeparator(index: number, count: number): boolean {
+  return index > 0 && index < count - 1
+}
+
 // ── chmod 的返回形状 ─────────────────────────────────────────────
 // ⚠ 这两个形状定义在主进程 `services/sftp/browser.ts`（ChmodPlan / ChmodResult），
 // 渲染层不得不镜像一份才能拿到类型；这属于契约漂移风险（已向 lead 提出建议上移 shared）。

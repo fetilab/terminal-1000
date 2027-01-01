@@ -216,7 +216,11 @@ const Row = memo(function Row({ conn, selected, showInfo, ping, sessionState }: 
           variant="primary"
           disabled={!canConnect}
           title={canConnect ? '打开终端' : `${KIND_LABEL[conn.kind]} 工作区尚未接入`}
-          onClick={() => void connectTo(conn)}
+          onClick={(e) => {
+            // 双击按钮会触发两次 click（detail=2）—— 一次手势只应打开一个会话
+            if (e.detail > 1) return
+            void connectTo(conn)
+          }}
         >
           连接
         </Button>

@@ -40,6 +40,7 @@ import {
   modeToOctal,
   octalToMode,
   parentRemote,
+  showBreadcrumbSeparator,
   type ChmodPlanResult,
   type ChmodRunResult,
   type OpenEditorResult,
@@ -1327,7 +1328,9 @@ export default function SftpBrowser({ sessionId, title }: SftpBrowserProps): Rea
                 >
                   {seg.label}
                 </button>
-                {i < arr.length - 1 ? <span className="sftp-crumb__sep">/</span> : null}
+                {showBreadcrumbSeparator(i, arr.length) ? (
+                  <span className="sftp-crumb__sep">/</span>
+                ) : null}
               </span>
             ))}
           </div>

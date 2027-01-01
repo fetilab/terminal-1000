@@ -49,6 +49,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   theme: 'system',
   language: 'zh-CN',
   restoreLastSession: true,
+  reopenBehavior: 'new-tab',
   minimizeToTray: false,
   showTrayIcon: true,
   autoCheckUpdate: true,

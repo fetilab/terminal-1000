@@ -35,6 +35,7 @@ import {
   actions,
   applyAiAssistantName,
   applyHighlightRules,
+  applyReopenBehavior,
   applyTerminalSettings,
   applyTheme,
   loadConnections,
@@ -239,6 +240,7 @@ export function App(): React.JSX.Element {
      * 回环；广播带来的重复应用是幂等的，多跑一次没有副作用。
      */
     const off = subscribe(Events.SETTINGS_CHANGED, ({ path, settings }) => {
+      applyReopenBehavior(settings.app.reopenBehavior)
       if (path.startsWith('terminal.')) applyTerminalSettings(settings.terminal)
       if (path === 'ai.assistantName') applyAiAssistantName(settings.ai.assistantName)
       if (path.startsWith('highlights')) applyHighlightRules(settings.highlights)

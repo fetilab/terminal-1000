@@ -13,6 +13,13 @@ export interface AppSettings {
   language: Language
   /** 启动时打开上次的会话 */
   restoreLastSession: boolean
+  /**
+   * 再次打开同一连接（仍有关联的活动会话）时的行为。
+   *
+   * - new-tab：每次显式连接都新建会话标签（默认，同一主机可多开）
+   * - focus-existing：切回已有会话标签，不再新建
+   */
+  reopenBehavior: 'new-tab' | 'focus-existing'
   /** 关闭窗口时最小化到托盘而非退出 */
   minimizeToTray: boolean
   /** 托盘图标 */

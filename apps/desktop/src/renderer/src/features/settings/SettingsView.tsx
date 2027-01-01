@@ -26,6 +26,7 @@ import {
   actions,
   applyAiAssistantName,
   applyHighlightRules,
+  applyReopenBehavior,
   applyTerminalSettings,
   applyTheme,
   useStoreShallow,
@@ -82,6 +83,7 @@ function useSettings(): {
       setSettings(all)
       setError(null)
       applyTheme(all.app.theme)
+      applyReopenBehavior(all.app.reopenBehavior)
       applyAppearance(all)
     } catch (err) {
       setError(errorText(err))
@@ -106,6 +108,7 @@ function useSettings(): {
         )
         setSettings(next)
         if (path === 'app.theme') applyTheme(next.app.theme)
+        if (path === 'app.reopenBehavior') applyReopenBehavior(next.app.reopenBehavior)
         // 外观分组任一字段变化即整套重放（幂等）：预设/背景图/透明度/缩放立即生效
         if (path.startsWith('app.appearance.')) applyAppearance(next)
         // 终端相关改一项就推一次，已打开的 xterm 立刻跟着变（热更新）
@@ -129,6 +132,7 @@ function useSettings(): {
       )
       setSettings(next)
       applyTheme(next.app.theme)
+      applyReopenBehavior(next.app.reopenBehavior)
       applyAppearance(next)
       applyTerminalSettings(next.terminal)
       applyAiAssistantName(next.ai.assistantName)

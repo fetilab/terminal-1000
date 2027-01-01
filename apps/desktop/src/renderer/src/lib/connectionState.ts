@@ -42,3 +42,24 @@ export function aggregateConnectionState(
   }
   return best
 }
+
+/** 仍可复用的会话状态：连接中/认证中/校验指纹/已连接 */
+const REUSABLE_STATES = new Set<ConnectionState>([
+  'ready',
+  'verifying-host-key',
+  'authenticating',
+  'connecting',
+])
+
+/**
+ * 在已打开标签里找该连接**仍活着**的会话（"切回已有会话"模式用）。
+ * 失败/已断开的标签不算：它们不应吞掉一次新的连接尝试。
+ */
+export function findReusableTab<T extends ConnectionScopedTab>(
+  tabs: readonly T[],
+  connectionId: string,
+): T | undefined {
+  return tabs.find(
+    (tab) => tab.connectionId === connectionId && tab.state !== 'idle' && REUSABLE_STATES.has(tab.state),
+  )
+}

@@ -275,6 +275,16 @@ export const SETTINGS_FIELDS: Record<
       hint: '整体放大/缩小（0.8 ~ 1.4），终端字号另有单独设置',
     },
     { path: 'app.restoreLastSession', label: '启动时恢复上次会话', kind: 'switch', hint: '只恢复界面状态，不会自动重连主机' },
+    {
+      path: 'app.reopenBehavior',
+      label: '再次打开已连接的会话',
+      kind: 'select',
+      options: [
+        { value: 'new-tab', label: '新建会话标签（默认）' },
+        { value: 'focus-existing', label: '切到已有会话' },
+      ],
+      hint: '从连接中心再次点开同一台主机时的行为；默认新建标签，便于同时开多个终端',
+    },
     { path: 'app.minimizeToTray', label: '关闭窗口时最小化到托盘', kind: 'switch' },
     { path: 'app.showTrayIcon', label: '显示托盘图标', kind: 'switch' },
     { path: 'app.autoCheckUpdate', label: '自动检查更新', kind: 'switch', hint: '启动时检查；关闭后完全不再检查' },

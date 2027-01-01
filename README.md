@@ -5,7 +5,7 @@
 **terminal-1000** 把终端、文件传输、端口转发、图形远程桌面、服务器监控和笔记整合到一个桌面应用，
 面向需要管理多台服务器的开发者与运维人员。独立实现、自研协议栈，**GPL-3.0** 开源。
 
-**许可证：[GPL-3.0](LICENSE)** · 当前版本：**v0.5.0** ·
+**许可证：[GPL-3.0](LICENSE)** · 当前版本：**v0.5.1** ·
 [下载安装包](https://github.com/fetilab/terminal-1000/releases) · [文档索引](#文档)
 
 ![terminal-1000 工作区：SSH 终端、SFTP 文件栏与服务器监控](docs/screenshots/workspace-monitor.png)
@@ -77,11 +77,11 @@ systemd 常驻。部署、防火墙、备份回滚与故障排查见完整指南
 
 | 格式 | 适用 | 安装 |
 |---|---|---|
-| `.deb` | Debian / Ubuntu 及衍生 | `sudo apt install ./terminal-1000_0.5.0_amd64.deb` |
-| `.rpm` | Fedora / openSUSE / RHEL 系 | `sudo dnf install ./terminal-1000-0.5.0.x86_64.rpm` |
-| `.pacman` | Arch / Manjaro | `sudo pacman -U terminal-1000-0.5.0.pacman` |
+| `.deb` | Debian / Ubuntu 及衍生 | `sudo apt install ./terminal-1000_0.5.1_amd64.deb` |
+| `.rpm` | Fedora / openSUSE / RHEL 系 | `sudo dnf install ./terminal-1000-0.5.1.x86_64.rpm` |
+| `.pacman` | Arch / Manjaro | `sudo pacman -U terminal-1000-0.5.1.pacman` |
 | `.AppImage` | 任意发行版 | `chmod +x` 后直接运行 |
-| `.flatpak` | 支持 Flatpak 的环境 | `flatpak install ./terminal-1000-0.5.0-x86_64.flatpak` |
+| `.flatpak` | 支持 Flatpak 的环境 | `flatpak install ./terminal-1000-0.5.1-x86_64.flatpak` |
 | `.exe` | Windows 10+ | NSIS 安装器 |
 | `.apk` | Android 平板（ARM / x86_64） | 见 [docs/ANDROID.md](docs/ANDROID.md) |
 

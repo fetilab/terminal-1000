@@ -22,6 +22,7 @@
 export const SETTINGS_CONSUMERS: Record<string, string> = {
   // ── 外观与通用 ──
   'app.theme': 'lib/store.ts applyTheme() → 根节点 data-theme + 终端配色跟随',
+  'app.reopenBehavior': 'lib/store.ts connectTo() → 同一连接再次打开时新建会话标签或切回已有会话（默认 new-tab）',
   'app.appearance.preset': 'theme/appearance.ts applyAppearance() → paletteFor(preset) 写入根节点全套 CSS 令牌（背景/面板/文字/强调）',
   'app.appearance.backgroundImage': 'theme/appearance.ts applyAppearance() → --t1000-bg-image（只接受本地来源，http(s) 一律拒绝）',
   'app.appearance.backgroundOpacity': 'theme/appearance.ts applyAppearance() → --t1000-bg-image-opacity / --t1000-dyn-bg-opacity（壁纸自身不透明度；0 = 媒体层隐藏）',
