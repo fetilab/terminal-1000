@@ -7,6 +7,17 @@
 "修复了 X 的问题"。因为这个项目里有一批缺陷属于"看起来正常、实际从未生效"，
 把根因写下来，比写"已修复"对后来者有用得多。
 
+## [0.5.6] - 2027-01-01
+
+### 修复
+
+**VNC 带画质/压缩档位时连接被服务端立即断开**：TigerVNC 的 QualityLevel0..9
+（-32..-23）与 CompressLevel0..9（-256..-247）是单值伪编码，旧实现误按「伪编码 +
+4 字节参数」发送。默认连接带 `qualityLevel=6/compressionLevel=2` 时，SetEncodings
+多出 8 字节，后续 FramebufferUpdateRequest 被服务端误读为 QEMU 子消息 255
+（Unknown QEMU submessage type 255）并立即断开，表现为无限加载/连不上。已按 TigerVNC
+官方 encodings.h 修正编码号，更新夹具与单测；真实 TigerVNC 实测可正常接收 41 帧。
+
 ## [0.5.5] - 2027-01-01
 
 ### 修复
