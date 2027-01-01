@@ -38,7 +38,7 @@ describe('VNC 凭据保鲜（解锁后首次连接）', () => {
     setStoreService(store)
     setVncManagerForTests(fakeManager)
     try {
-      const res = vncHandlers.connect({ connection: locked }, {} as IpcContext)
+      const res = vncHandlers.connect!({ connection: locked }, {} as IpcContext)
       expect(res).toMatchObject({ sessionId: 's1' })
       expect(captured?.password).toBe('114514')
       expect(captured?.password).not.toBe('__LOCKED__')
