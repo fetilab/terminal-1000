@@ -7,6 +7,17 @@
 "修复了 X 的问题"。因为这个项目里有一批缺陷属于"看起来正常、实际从未生效"，
 把根因写下来，比写"已修复"对后来者有用得多。
 
+## [0.5.7] - 2027-01-01
+
+### 修复
+
+**重启解锁后首次连接 VNC 会认证失败（看起来像 VNC 密码被重置）**：本地库锁定时
+加载的连接对象里 `password` 是 `__LOCKED__` 掩码；解锁后立即连接时渲染层仍拿着这份
+旧缓存。RDP/SSH/Telnet 在主进程有 `withFreshSecrets` 按 id 回库取权威明文，但 VNC
+域漏了这层，结果把 `__LOCKED__` 当作 VNC 密码发出，TigerVNC 返回 Authentication
+failed。已在 VNC connect handler 补上 `withFreshSecrets`，并在渲染层 store.connectTo
+解锁后重新 `getConnection` 取最新记录；新增 VNC 凭据保鲜单测。
+
 ## [0.5.6] - 2027-01-01
 
 ### 修复
