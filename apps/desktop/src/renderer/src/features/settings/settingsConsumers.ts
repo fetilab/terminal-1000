@@ -139,7 +139,6 @@ export const SECTION_CONSUMERS: Record<string, string> = {
     'lib/store 订阅 hotkey 事件 + features/settings/HotkeysEditor 编辑绑定；' +
     '实际按键分发在主进程 hotkey 服务（渲染层只负责展示与编辑）',
   vault: '动作型 section（创建/修改主密码、锁定）—— 见 features/settings/VaultSettings.tsx 与 lib/vault.ts',
-  keys: 'features/settings/KeyManagerPanel.tsx（SSH 密钥生成/导入、凭证库、known_hosts 指纹管理）',
 }
 
 /**

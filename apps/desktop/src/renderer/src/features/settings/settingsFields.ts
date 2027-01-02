@@ -67,11 +67,10 @@ export const SECTION_META: Record<SettingsSection, { label: string; icon: string
   // vault 管**主密码与加解密**。两者混在一个分区里会让用户找不到东西。
   security: { label: '锁定与备份', icon: 'clock', blurb: '空闲自动锁定与备份保留' },
   vault: { label: '存储与安全', icon: 'lock', blurb: '主密码、凭据加密与锁定' },
-  keys: { label: 'SSH 密钥', icon: 'key', blurb: '生成/导入密钥、凭证库与已知主机指纹' },
 }
 
 export const SETTINGS_FIELDS: Record<
-  Exclude<SettingsSection, 'highlights' | 'hotkeys' | 'vault' | 'keys'>,
+  Exclude<SettingsSection, 'highlights' | 'hotkeys' | 'vault'>,
   readonly FieldDef[]
 > = {
   app: [

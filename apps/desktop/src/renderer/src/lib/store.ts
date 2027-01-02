@@ -165,7 +165,6 @@ export type SettingsSectionId =
   | 'sync'
   | 'security'
   | 'vault'
-  | 'keys'
 
 /** 分组过滤器：前四个是固定视图，其余是分组 id */
 export const FILTER_ALL = '__all__'
@@ -246,7 +245,7 @@ export interface AppState {
   /** 外部服务面板当前分区 */
   servicesSection: 'sync' | 'mcp'
   /** 工具页当前选中的工具 */
-  toolsSection: 'password' | 'manual'
+  toolsSection: 'password' | 'sshkeys' | 'manual'
   /** 全局搜索面板是否打开（放 store 是为了任何视图都能开它，不用逐层传 prop） */
   globalSearchOpen: boolean
   /**
@@ -769,7 +768,7 @@ export const actions = {
     setState({ servicesSection: section })
   },
 
-  setToolsSection(section: 'password' | 'manual') {
+  setToolsSection(section: 'password' | 'sshkeys' | 'manual') {
     setState({ toolsSection: section })
   },
 

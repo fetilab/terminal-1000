@@ -18,10 +18,11 @@ import { Icon, type IconName } from '../../components/Icon'
 import { toast } from '../../components/Toast'
 import { actions, useStoreShallow } from '../../lib/store'
 import { CommandManual } from './CommandManual'
+import { KeyManagerPanel } from './KeyManagerPanel'
 import './tools.css'
 import { copyText } from '../../lib/clipboard'
 
-type ToolId = 'password' | 'manual'
+type ToolId = 'password' | 'sshkeys' | 'manual'
 
 interface ToolEntry {
   id: ToolId
@@ -32,6 +33,7 @@ interface ToolEntry {
 
 const TOOLS: ToolEntry[] = [
   { id: 'password', label: '密码生成器', icon: 'key', blurb: '本机生成，不落盘不联网' },
+  { id: 'sshkeys', label: 'SSH 密钥', icon: 'terminal', blurb: '生成/导入密钥、凭证与已知主机指纹' },
   { id: 'manual', label: '命令手册', icon: 'list', blurb: '离线命令速查（214 条 / 9 类）' },
 ]
 
@@ -196,7 +198,7 @@ export function ToolsSidebar(): React.JSX.Element {
       </div>
       <div className="panel-footer">
         <span className="form-footer-hint">
-          AI 助手与命令手册已各自成页（左侧导航「AI 助手」）
+          SSH 密钥只保存在本机；连接时可在凭据中选择使用
         </span>
       </div>
     </aside>
@@ -211,6 +213,24 @@ export default function ToolsView(): React.JSX.Element {
     return (
       <main className="content" aria-label="命令手册">
         <CommandManual />
+      </main>
+    )
+  }
+
+  if (section === 'sshkeys') {
+    return (
+      <main className="content" aria-label="SSH 密钥">
+        <div className="t-toolbar">
+          <Icon name="key" size={15} />
+          <span className="panel-title">SSH 密钥</span>
+          <div className="t-toolbar__spacer" />
+          <Button size="sm" variant="ghost" icon="connections" onClick={() => actions.setView('connections')}>
+            返回连接中心
+          </Button>
+        </div>
+        <div className="content-scroll">
+          <KeyManagerPanel />
+        </div>
       </main>
     )
   }
@@ -231,4 +251,3 @@ export default function ToolsView(): React.JSX.Element {
     </main>
   )
 }
-

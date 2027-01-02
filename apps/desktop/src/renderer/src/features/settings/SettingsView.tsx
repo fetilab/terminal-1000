@@ -43,7 +43,6 @@ import { HighlightsEditor } from './HighlightsEditor'
 import { HotkeysEditor } from './HotkeysEditor'
 import { ServerIdentityPanel } from './ServerIdentityPanel'
 import { VaultSettings } from './VaultSettings'
-import { KeyManagerPanel } from './KeyManagerPanel'
 import { SettingsMaintenancePanel } from './SettingsMaintenancePanel'
 import './settings.css'
 
@@ -58,7 +57,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   'transfer',
   'sync',
   'vault',
-  'keys',
 ]
 
 /* ── 数据 ──────────────────────────────────────── */
@@ -458,7 +456,7 @@ export default function SettingsView(): React.JSX.Element {
   const meta = SECTION_META[section]
   const defs = useMemo(
     () =>
-    section === 'highlights' || section === 'hotkeys' || section === 'vault' || section === 'keys'
+    section === 'highlights' || section === 'hotkeys' || section === 'vault'
         ? []
         : SETTINGS_FIELDS[section],
     [section],
@@ -510,8 +508,6 @@ export default function SettingsView(): React.JSX.Element {
       <div className="content-scroll settings-body">
         {section === 'vault' ? (
           <VaultSettings />
-        ) : section === 'keys' ? (
-          <KeyManagerPanel />
         ) : section === 'highlights' ? (
           <HighlightsEditor
             rules={settings.highlights}

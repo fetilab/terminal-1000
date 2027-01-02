@@ -2,7 +2,7 @@
 // Copyright (C) 2026 terminal-1000 contributors
 
 /**
- * 设置 → SSH 密钥与已知主机。
+ * 工具 → SSH 密钥与已知主机。
  *
  * 四块能力：
  * 1. 已保存凭证（store.listCredentials / deleteCredential）
