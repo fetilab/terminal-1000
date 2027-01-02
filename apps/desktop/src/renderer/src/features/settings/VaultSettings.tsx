@@ -210,7 +210,7 @@ export function VaultSettings(): React.JSX.Element {
             </>
           ) : null}
 
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 14 }}>
             <Button variant="ghost" onClick={reset}>
               取消
             </Button>
