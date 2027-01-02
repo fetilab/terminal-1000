@@ -196,7 +196,7 @@ const Sparkline = memo(function Sparkline({
 
 /* ── 各卡片 ────────────────────────────────────── */
 
-function SystemCard({ data }: { data: SystemMetrics }): React.JSX.Element {
+function SystemCard({ data, temperatureC }: { data: SystemMetrics; temperatureC?: number }): React.JSX.Element {
   const rows: Array<[string, React.ReactNode]> = [
     ['主机名', data.hostname ?? '—'],
     ['发行版', data.distro ?? '—'],
@@ -210,6 +210,7 @@ function SystemCard({ data }: { data: SystemMetrics }): React.JSX.Element {
       data.loadAvg ? data.loadAvg.map((n) => n.toFixed(2)).join(' / ') : '—',
     ],
   ]
+  if (temperatureC !== undefined) rows.push(['CPU 温度', formatTemperature(temperatureC)])
   return (
     <Card kind="system">
       <div className="kv">
@@ -226,10 +227,7 @@ function SystemCard({ data }: { data: SystemMetrics }): React.JSX.Element {
 
 function CpuCard({ data, history }: { data: CpuMetrics; history: number[] }): React.JSX.Element {
   return (
-    <Card
-      kind="cpu"
-      extra={data.temperatureC === undefined ? null : <Badge tone="warn">{formatTemperature(data.temperatureC)}</Badge>}
-    >
+    <Card kind="cpu">
       <MetricBar
         label={data.model ?? '总体使用率'}
         value={formatPercent(data.usage, 1)}
@@ -816,6 +814,9 @@ export function MonitorPanel({ sessionId, title, onClose }: MonitorPanelProps): 
 
   const enabled = cards.filter((c) => c.enabled).sort((a, b) => a.order - b.order)
   const useAgent = snapshot?.source === 'agent'
+  const localSession = useStoreShallow((s) => ({
+    local: Boolean(sessionId && s.tabs.some((t) => t.sessionId === sessionId && t.kind === 'local')),
+  })).local
 
   const [history, setHistory] = useState<MonitorHistorySample[]>([])
   const [alertsOpen, setAlertsOpen] = useState(false)
@@ -945,7 +946,7 @@ export function MonitorPanel({ sessionId, title, onClose }: MonitorPanelProps): 
               switch (card.kind) {
                 case 'system':
                   return snapshot.system ? (
-                    <SystemCard key={card.kind} data={snapshot.system} />
+                    <SystemCard key={card.kind} data={snapshot.system} temperatureC={snapshot.cpu?.temperatureC} />
                   ) : (
                     <Card key={card.kind} kind="system" empty={MISSING_HINT.system} />
                   )
@@ -1037,9 +1038,13 @@ export function MonitorPanel({ sessionId, title, onClose }: MonitorPanelProps): 
                 <div className="monitor__channel">
                   <span>
                     采集通道：
-                    {useAgent ? '远端常驻代理，经 SSH 隧道取数（推荐）' : '每次 exec 采集脚本（兼容模式）'}
+                    {localSession
+                      ? '本机采集（脚本模式）'
+                      : useAgent
+                        ? '远端常驻代理，经 SSH 隧道取数（推荐）'
+                        : '每次 exec 采集脚本（兼容模式）'}
                   </span>
-                  {useAgent ? (
+                  {localSession ? null : useAgent ? (
                     <Button
                       size="sm"
                       variant="ghost"

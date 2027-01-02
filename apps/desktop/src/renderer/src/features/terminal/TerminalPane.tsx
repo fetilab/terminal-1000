@@ -337,6 +337,10 @@ export function TerminalPane({ tab, visible }: TerminalPaneProps): React.JSX.Ele
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
   const [findText, setFindText] = useState('')
   const [dims, setDims] = useState<{ cols: number; rows: number } | null>(null)
+  /** 初次尺寸同步是否已做过（local 终端要在首次同步前清掉旧列宽渲染的提示符） */
+  const initialResizeSentRef = useRef(false)
+  /** 本机 kitty 终端首帧输出门控：初始 resize 送达 PTY 前丢弃按默认 80×24 排版的旧提示符 */
+  const dropLocalOutputRef = useRef(true)
   /** kitty 引擎句柄（只有 kitty 后端时才非空） */
   const kittyRef = useRef<KittyEngine | null>(null)
   /** kitty 启动失败过：这一窗格钉死用 xterm，避免每次重连都再炸一遍 */
@@ -717,8 +721,17 @@ export function TerminalPane({ tab, visible }: TerminalPaneProps): React.JSX.Ele
         writer.attach(term)
         setReady(true)
 
-        // 尺寸变化 → 通知主进程，让远端 PTY 的 winsize 跟上
-        const resizeSub = term.onResize(({ cols, rows }) => {
+        /**
+         * 把当前网格尺寸同步给后端 PTY。
+         *
+         * 不能只监听 onResize：kitty 引擎在 open() 时就按最终尺寸建好网格，
+         * 之后 fit() 若 cols/rows 没有变化就不会触发回调 → 后端 PTY 一直停在
+         * 默认 80×24，shell 按 80 列排版提示符，而画面按窄面板网格显示，
+         * 表现为「一打开终端就是错位的碎字符」。xterm 初始 fit 恰好会触发一次
+         * resize，所以那条路径只是碰巧正常。这里在监听挂好后主动同步一次；
+         * 会话 ID 晚到（pty.open 异步返回）时由下方 effect 再补一次。
+         */
+        const syncBackendSize = (cols: number, rows: number): void => {
           setDims({ cols, rows })
           const current = tabRef.current
           if (!current.sessionId) return
@@ -726,8 +739,14 @@ export function TerminalPane({ tab, visible }: TerminalPaneProps): React.JSX.Ele
           void invoke(domain, 'resize', sessionPayload(current.kind, current.sessionId, { cols, rows })).catch(
             () => undefined,
           )
+        }
+        // 尺寸变化 → 通知主进程，让远端 PTY 的 winsize 跟上
+        const resizeSub = term.onResize(({ cols, rows }) => {
+          syncBackendSize(cols, rows)
         })
         cleanups.push(() => resizeSub.dispose())
+        initialResizeSentRef.current = false
+        dropLocalOutputRef.current = true
 
         // 键盘输入 → 会话
         const dataSub = term.onData((data) => {
@@ -979,6 +998,37 @@ export function TerminalPane({ tab, visible }: TerminalPaneProps): React.JSX.Ele
   }, [termCfg, resolvedTheme, ready, canvasAlpha])
 
   /* ── 尺寸跟踪 ─────────────────────────────────── */
+  // 会话 ID 可能晚于终端引擎就绪（pty.open 异步返回）：拿到后再同步一次初始尺寸，
+  // 否则后端 PTY 仍是默认 80×24，提示符会按错误列宽排版。
+  useEffect(() => {
+    if (!ready || !tab.sessionId) return
+    const term = termRef.current
+    if (!term) return
+    const firstSync = !initialResizeSentRef.current
+    if (firstSync) initialResizeSentRef.current = true
+    setDims({ cols: term.cols, rows: term.rows })
+    const domain = terminalDomain(tab.kind)
+    void invoke(domain, 'resize', sessionPayload(tab.kind, tab.sessionId, { cols: term.cols, rows: term.rows }))
+      .then(() => {
+        if (!(firstSync && tab.kind === 'local')) {
+          dropLocalOutputRef.current = false
+          return
+        }
+        // 本地 PTY 启动很快：kitty 引擎/WASM 加载期间 shell 已按默认 80×24 打印提示符。
+        // 先保持门控吞掉旧提示符与 resize 触发的重绘，等 IPC 队列排空后清屏、放开输出，
+        // 再发一个回车让 shell 按正确列宽打印一条全新提示符。
+        window.setTimeout(() => {
+          if (dropLocalOutputRef.current === false) return
+          kittyRef.current?.clear()
+          dropLocalOutputRef.current = false
+          void invoke('pty', 'write', { ptyId: tab.sessionId, data: '\r' }).catch(() => undefined)
+        }, 80)
+      })
+      .catch(() => {
+        dropLocalOutputRef.current = false
+      })
+  }, [ready, tab.sessionId, tab.kind, engineNonce])
+
   useEffect(() => {
     const host = hostRef.current
     const fit = fitRef.current
@@ -1017,6 +1067,7 @@ export function TerminalPane({ tab, visible }: TerminalPaneProps): React.JSX.Ele
     if (tab.kind === 'local') {
       return subscribe(Events.PTY_DATA, (p) => {
         if (p.ptyId !== sessionId) return
+        if (dropLocalOutputRef.current) return
         writer.push(p.data)
       })
     }

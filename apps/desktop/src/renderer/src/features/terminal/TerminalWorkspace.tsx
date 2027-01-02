@@ -192,9 +192,19 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
 
   const mono = active
 
-  const showQuick = isTerminalLike && quickcmdOpen
-  const showFiles = isTerminalLike && hasFiles && mono.filesOpen && Boolean(mono.sessionId)
-  const showMonitor = isTerminalLike && mono.monitorOpen
+  const wantQuick = isTerminalLike && quickcmdOpen
+  const wantFiles = isTerminalLike && hasFiles && mono.filesOpen && Boolean(mono.sessionId)
+  const wantMonitor = isTerminalLike && mono.monitorOpen
+  // 窄窗口保护：终端必须至少保留一个可读的最低宽度（宽屏时 320，极窄时按容器自适应）。
+  // 只有「预留终端最低宽度后还放得下该栏下限」时才显示侧栏 —— 否则窄窗口里
+  // 文件栏 + 监控栏会把终端挤成十几像素，看起来就像终端渲染崩坏了。
+  const reserveTerm = wsWidth > 0 ? Math.min(PANES_MIN, Math.max(160, wsWidth - 24)) : 0
+  let remainForPanels = wsWidth > 0 ? Math.max(0, wsWidth - reserveTerm) : Number.POSITIVE_INFINITY
+  const showQuick = wantQuick && (remainForPanels === Number.POSITIVE_INFINITY || remainForPanels >= 150 + SPLITTER_W)
+  if (showQuick) remainForPanels -= 150 + SPLITTER_W
+  const showFiles = wantFiles && (remainForPanels === Number.POSITIVE_INFINITY || remainForPanels >= 200 + SPLITTER_W)
+  if (showFiles) remainForPanels -= 200 + SPLITTER_W
+  const showMonitor = wantMonitor && (remainForPanels === Number.POSITIVE_INFINITY || remainForPanels >= 180 + SPLITTER_W)
 
   /**
    * 面板宽度分配。
@@ -207,7 +217,7 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
    */
   const splitterCount = (showQuick ? 1 : 0) + (showFiles ? 1 : 0) + (showMonitor ? 1 : 0)
   const budget = wsWidth > 0
-    ? Math.max(0, wsWidth - PANES_MIN - splitterCount * SPLITTER_W)
+    ? Math.max(0, wsWidth - reserveTerm - splitterCount * SPLITTER_W)
     : Number.POSITIVE_INFINITY
   const want = (showQuick ? quickW.width : 0) + (showFiles ? filesW.width : 0) + (showMonitor ? monitorW.width : 0)
   const k = budget !== Number.POSITIVE_INFINITY && want > budget && want > 0 ? budget / want : 1
