@@ -228,7 +228,7 @@ export default function ToolsView(): React.JSX.Element {
             返回连接中心
           </Button>
         </div>
-        <div className="content-scroll">
+        <div className="content-scroll" style={{ padding: 18 }}>
           <KeyManagerPanel />
         </div>
       </main>
