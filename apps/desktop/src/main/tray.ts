@@ -55,6 +55,8 @@ export interface TrayOptions {
   showWindow: () => void
   /** 退出应用 */
   quit: () => void
+  /** 打开新窗口（可选） */
+  newWindow?: () => void
 }
 
 /**
@@ -81,6 +83,7 @@ export function syncTray(
     tray.setContextMenu(
       Menu.buildFromTemplate([
         { label: '显示主窗口', click: () => options.showWindow() },
+        ...(options.newWindow ? [{ label: '新建窗口', click: () => options.newWindow?.() }] : []),
         { type: 'separator' },
         {
           label: '检查更新…',

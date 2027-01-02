@@ -15,7 +15,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Actions, type AgentProbeInfo } from '@t1000/shared'
+import { Actions, type AgentProbeInfo, type MonitorHistorySample } from '@t1000/shared'
 import { AppError } from '../../errors'
 import type { IpcContext } from '../../ipc/router'
 import { clearSessions, registerSession, registerWritable } from '../session-registry'
@@ -144,6 +144,26 @@ describe('本地 PTY 会话作为监控目标', () => {
     expect(snap.system?.hostname).toBe('t1000-local-host')
     const refreshed = await call<unknown>('refresh', { sessionId: PTY_ID })
     expect(refreshed).toBeTruthy()
+  })
+
+  it('★ getHistory 返回已采集的历史样本，limit 生效，未知会话返回空数组', async () => {
+    await call('start', { sessionId: PTY_ID })
+    const res = await call<{ samples: MonitorHistorySample[] }>('getHistory', {
+      sessionId: PTY_ID,
+      limit: 360,
+    })
+    expect(res.samples.length).toBeGreaterThan(0)
+    expect(res.samples[0]).toMatchObject({ cpu: 12.5, memPercent: 50, diskPercent: 0 })
+    expect(typeof res.samples[0]!.t).toBe('number')
+    const limited = await call<{ samples: MonitorHistorySample[] }>('getHistory', {
+      sessionId: PTY_ID,
+      limit: 1,
+    })
+    expect(limited.samples).toHaveLength(1)
+    const unknown = await call<{ samples: MonitorHistorySample[] }>('getHistory', {
+      sessionId: 'no-such-session',
+    })
+    expect(unknown.samples).toEqual([])
   })
 
   it('★ probeAgent 对本地 PTY 返回不弹窗的结构化信息', async () => {

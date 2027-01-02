@@ -101,6 +101,8 @@ interface Draft {
   passphrase: string
   identityId: string
   authOrder: SshAuthType[]
+  forwardAgent: boolean
+  identitiesOnly: boolean
   note: string
   storeType: StoreType
   timeoutMs: string
@@ -143,6 +145,8 @@ function emptyDraft(): Draft {
     passphrase: '',
     identityId: '',
     authOrder: [],
+    forwardAgent: false,
+    identitiesOnly: false,
     note: '',
     storeType: 'local',
     timeoutMs: '15000',
@@ -204,6 +208,8 @@ function toDraft(conn: UiConnection & { kind: 'ssh' }): Draft {
     passphrase: conn.passphrase ?? '',
     identityId: conn.identityId ?? '',
     authOrder: conn.authOrder ?? [],
+    forwardAgent: conn.forwardAgent ?? false,
+    identitiesOnly: conn.identitiesOnly ?? false,
     note: conn.note ?? '',
     storeType: conn.storeType ?? 'local',
     timeoutMs: opt?.timeoutMs === undefined ? '' : String(opt.timeoutMs),
@@ -313,6 +319,8 @@ function buildConnection(draft: Draft, existing: UiConnection | undefined, id: s
       : {}),
     ...(draft.authType === 'identity' && draft.identityId ? { identityId: draft.identityId } : {}),
     ...(draft.authOrder.length > 0 ? { authOrder: draft.authOrder } : {}),
+    ...(draft.forwardAgent ? { forwardAgent: true } : {}),
+    ...(draft.identitiesOnly ? { identitiesOnly: true } : {}),
     ...(draft.note ? { note: draft.note } : {}),
     ...(proxy ? { proxy } : {}),
     ...(jumpChain.length > 0 ? { jumpChain } : {}),
@@ -706,6 +714,19 @@ export default function ConnectionForm(): React.JSX.Element {
         <Field label="认证顺序" className="t-grid__span2" hint="留空则使用库默认顺序；可拖拽式调整（用箭头按钮）">
           <AuthOrderEditor value={draft.authOrder} onChange={(v) => patch('authOrder', v)} />
         </Field>
+
+        <div className="t-grid t-grid--2 t-grid__span2" style={{ gap: 10 }}>
+          <Switch
+            checked={draft.forwardAgent}
+            onChange={(v) => patch('forwardAgent', v)}
+            label="转发 SSH agent（ForwardAgent）"
+          />
+          <Switch
+            checked={draft.identitiesOnly}
+            onChange={(v) => patch('identitiesOnly', v)}
+            label="仅使用此私钥身份（IdentitiesOnly，不尝试 agent 中其它密钥）"
+          />
+        </div>
 
         <Field label="主机备注" className="t-grid__span2">
           <TextArea

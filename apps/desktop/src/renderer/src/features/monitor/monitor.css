@@ -280,3 +280,76 @@
 .monitor__issues .metric__sub {
   padding: 1px 0;
 }
+
+/* 历史走势（后端环形缓冲） */
+.trend {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.trend__top {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.trend__label {
+  flex: 1;
+  min-width: 0;
+  color: var(--t1000-fg-muted);
+}
+
+.trend__value {
+  color: var(--t1000-fg);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.trend__spark {
+  display: block;
+  width: 100%;
+  height: 26px;
+  overflow: visible;
+}
+
+/* 监控告警设置表单 */
+.alert-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.alert-form__enable {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--t1000-border);
+  border-radius: var(--t1000-radius-sm);
+  background: var(--t1000-bg-raised);
+}
+
+.alert-form__label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--t1000-fg);
+}
+
+.alert-form__grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.alert-form__error {
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--t1000-danger) 42%, transparent);
+  border-radius: var(--t1000-radius-sm);
+  background: color-mix(in srgb, var(--t1000-danger) 10%, transparent);
+  color: var(--t1000-fg-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}

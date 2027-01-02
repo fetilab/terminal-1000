@@ -18,13 +18,23 @@
 
 import {
   MONITOR_TIER_INTERVALS,
+  type MonitorAlertSettings,
   type MonitorCardConfig,
   type MonitorCardKind,
+  type MonitorHistorySample,
   type MonitorSettings,
   type MonitorSnapshot,
   type MonitorTier,
 } from '@t1000/shared'
 import type { ExecResult } from '../session-registry'
+import {
+  createAlertState,
+  evaluateAlerts,
+  formatAlertNotification,
+  resetAlertState,
+  type AlertCooldownState,
+} from './alerts'
+import { MonitorHistoryRing, sampleFromSnapshot } from './history'
 import { parseCollectorOutput } from './parser'
 import {
   DEFAULT_FAILURE_PAUSE_THRESHOLD,
@@ -105,6 +115,23 @@ export interface StartOptions {
   failurePauseThreshold?: number
 }
 
+/**
+ * 告警接线（可选注入，便于单测）。
+ *
+ * 生产环境由 monitor/index.ts 注入 `getSettings().monitor` 与 Electron Notification；
+ * 单测注入假设置与 spy 回调即可验证阈值触发、冷却去重与多指标合并。
+ */
+export interface CollectorAlertOptions {
+  /** 读取监控告警设置；未配置 / undefined 视为未启用 */
+  getAlertSettings?: () => Partial<MonitorAlertSettings> | null | undefined
+  /** 发送系统通知（标题 + 正文） */
+  notify?: (title: string, body: string) => void
+  /** 会话展示名（标题 / hostname）；为空时退回快照 hostname / sessionId */
+  getSessionLabel?: (sessionId: string) => string | undefined
+  /** 历史环形缓冲容量（默认 360） */
+  historyCapacity?: number
+}
+
 /** 默认卡片配置：CPU 走快档，磁盘/GPU 走慢档（采集成本差异大） */
 export const DEFAULT_CARDS: readonly MonitorCardConfig[] = [
   { kind: 'system', enabled: true, order: 0, tier: 'medium' },
@@ -163,6 +190,10 @@ interface SessionState {
   merged: MonitorSnapshot | null
   /** 当前走代理还是脚本（首次采集时判定，失败会自动回退） */
   source: 'agent' | 'script'
+  /** 历史曲线环形缓冲（只存紧凑样本） */
+  history: MonitorHistoryRing
+  /** 告警冷却状态（按会话隔离） */
+  alertState: AlertCooldownState
 }
 
 export class MonitorCollector {
@@ -174,6 +205,7 @@ export class MonitorCollector {
     private readonly transport: CollectorTransport,
     private readonly events: CollectorEvents,
     private readonly clock: CollectorClock = systemClock,
+    private readonly options: CollectorAlertOptions = {},
   ) {}
 
   // ── 查询 ────────────────────────────────────────────────────────────────
@@ -192,6 +224,15 @@ export class MonitorCollector {
   /** 最近一次快照（不触发采集） */
   peek(sessionId: string): MonitorSnapshot | null {
     return this.sessions.get(sessionId)?.lastSnapshot ?? null
+  }
+
+  /**
+   * 某会话的历史曲线样本（旧 → 新）。
+   * 未启动 / 已停止清理的会话返回空数组；limit 只取最近 limit 条。
+   */
+  getHistory(sessionId: string, limit?: number): MonitorHistorySample[] {
+    const st = this.sessions.get(sessionId)
+    return st ? st.history.toArray(limit) : []
   }
 
   /** 会话平台（探测结果缓存）；未探测过返回 'unknown' */
@@ -270,6 +311,9 @@ export class MonitorCollector {
     if (!st) return
     this.clearTimer(st)
     st.status = 'stopped'
+    // 会话停止就清掉历史与冷却：重新启动时从空白曲线开始
+    st.history.clear()
+    resetAlertState(st.alertState)
     this.events.onStatus(sessionId, 'stopped')
   }
 
@@ -337,6 +381,8 @@ export class MonitorCollector {
         lastSnapshotAt: 0,
         merged: null,
         source: 'script',
+        history: new MonitorHistoryRing(this.options.historyCapacity),
+        alertState: createAlertState(),
       }
       this.sessions.set(sessionId, st)
     }
@@ -665,7 +711,38 @@ export class MonitorCollector {
       st.status = 'running'
       this.events.onStatus(st.sessionId, 'running')
     }
+    this.recordHistory(st, snapshot)
     this.events.onSnapshot(st.sessionId, snapshot)
+  }
+
+  /**
+   * 记录一个历史样本；启用告警时评估阈值，多个指标同时超限合并成一条通知。
+   * 通知失败（系统不支持 / 回调抛错）绝不打断采集循环。
+   */
+  private recordHistory(st: SessionState, snapshot: MonitorSnapshot): void {
+    const now = this.clock.now()
+    const sample = sampleFromSnapshot(snapshot, { now })
+    if (!sample) return
+    st.history.push(sample)
+
+    const settings = this.options.getAlertSettings?.()
+    if (!settings?.enabled) return
+
+    const alerts = evaluateAlerts(sample, settings, st.alertState, now)
+    if (alerts.length === 0) return
+    const notify = this.options.notify
+    if (!notify) return
+
+    const label =
+      this.options.getSessionLabel?.(st.sessionId)?.trim() ||
+      snapshot.system?.hostname ||
+      st.sessionId
+    const { title, body } = formatAlertNotification(label, alerts)
+    try {
+      notify(title, body)
+    } catch {
+      /* 通知失败不影响采集 */
+    }
   }
 
   private fail(st: SessionState, err: unknown): void {

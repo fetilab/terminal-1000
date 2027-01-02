@@ -22,7 +22,7 @@
 import { describe, expect, it } from 'vitest'
 import { writeFileSync } from 'node:fs'
 import type { ConnectionState } from '@t1000/shared'
-import { VncManager, type VncEventSink, type VncFrame } from './index'
+import { VncManager, type VncCursorUpdate, type VncEventSink, type VncFrame } from './index'
 
 const target = process.env.T1000_VNC_E2E
 const password = process.env.T1000_VNC_PASSWORD ?? ''
@@ -128,6 +128,7 @@ d('VNC 真实服务端端到端', () => {
 
       const states: Array<{ state: ConnectionState; message?: string }> = []
       const frames: VncFrame[] = []
+      const cursors: VncCursorUpdate[] = []
       const errors: string[] = []
 
       let resolveReady: (() => void) | undefined
@@ -143,10 +144,14 @@ d('VNC 真实服务端端到端', () => {
         },
         frame(sessionId, frame) {
           frames.push(frame)
-          resolveFrame?.()
+          // 服务端可能先发只含 Cursor/CursorPos 伪矩形的空帧，等真正含像素的帧
+          if (frame.rects.length > 0) resolveFrame?.()
         },
         clipboard() {},
         bell() {},
+        cursor(_id, cursor) {
+          cursors.push(cursor)
+        },
         error(sessionId, message) {
           errors.push(message)
         },
@@ -209,13 +214,53 @@ d('VNC 真实服务端端到端', () => {
         new Promise((_, rej) => setTimeout(() => rej(new Error('等待首帧超时（20s）')), 20_000)),
       ])
 
-      const first = frames[0]!
+      // 光标伪编码（TigerVNC 默认支持 Cursor）：首帧通常随 FramebufferUpdate 一起发来
+      // 静态桌面可能先发 0x0（reset）且之后不再变化；移动几次指针触发 X 光标更新。
+      for (const [px, py] of [
+        [200, 200],
+        [600, 300],
+        [400, 400],
+      ] as const) {
+        manager.sendPointer(sessionId, 0, px, py)
+        await new Promise((resolve) => setTimeout(resolve, 120))
+      }
+      for (let i = 0; i < 150; i += 1) {
+        if (cursors.some((c) => c.shape !== undefined && c.shape !== null)) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      // 指针移动会先触发局部小更新；累积到足够多矩形后再合成整屏（最多再等 5s）
+      for (let i = 0; i < 250; i += 1) {
+        if (frames.reduce((n, f) => n + f.rects.length, 0) >= 50) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+
+      const first = frames.find((f) => f.rects.length > 0) ?? frames[0]!
       expect(first.framebufferWidth).toBeGreaterThan(0)
       expect(first.framebufferHeight).toBeGreaterThan(0)
       expect(first.rects.length).toBeGreaterThan(0)
 
       const canvas = new Canvas(first.framebufferWidth, first.framebufferHeight)
       for (const f of frames) canvas.applyFrame(f)
+
+      const encodingCounts = new Map<number, number>()
+      for (const f of frames) {
+        for (const r of f.rects) {
+          if (r.encoding !== undefined) {
+            encodingCounts.set(r.encoding, (encodingCounts.get(r.encoding) ?? 0) + 1)
+          }
+        }
+      }
+      const shapeCursors = cursors.filter((c) => c.shape !== undefined && c.shape !== null)
+      const cursorPositions = cursors.filter((c) => c.x !== undefined && c.y !== undefined)
+      const cursorSummary = cursors
+        .slice(0, 12)
+        .map((c) =>
+          c.shape === null
+            ? 'reset'
+            : c.shape
+              ? `${c.shape.width}x${c.shape.height}@${c.shape.hotspotX},${c.shape.hotspotY}`
+              : `pos(${c.x},${c.y})`,
+        )
 
       // 真实桌面上一定不是纯黑（LXQt 面板/壁纸）
       const ratio = canvas.nonBlackRatio()
@@ -229,8 +274,14 @@ d('VNC 真实服务端端到端', () => {
       console.log(
         `[VNC E2E] ${host}:${port} → 分辨率 ${first.framebufferWidth}x${first.framebufferHeight}，` +
           `收到 ${frames.length} 帧 / ${frames.reduce((n, f) => n + f.rects.length, 0)} 个矩形，` +
-          `非黑像素占比 ${(ratio * 100).toFixed(1)}%，画面已写入 ${out}`,
+          `编码分布 ${JSON.stringify(Object.fromEntries(encodingCounts))}，` +
+          `光标形状 ${shapeCursors.length} 个（尺寸 ${shapeCursors.map((c) => `${c.shape!.width}x${c.shape!.height}@${c.shape!.hotspotX},${c.shape!.hotspotY}`).join(' ')}）/ 位置事件 ${cursorPositions.length} 个，` +
+          `cursor 事件明细 [${cursorSummary.join(', ')}]，帧矩形数 [${frames.map((f) => f.rects.length).join(', ')}]，` +
+          `错误 ${errors.length} 条，非黑像素占比 ${(ratio * 100).toFixed(1)}%，画面已写入 ${out}`,
       )
+
+      expect(errors, `协议错误：${errors.join(' | ')}`).toEqual([])
+      expect(shapeCursors.length, '未收到 Cursor 伪编码（VNC_CURSOR）').toBeGreaterThan(0)
 
       manager.disconnect(sessionId)
     },

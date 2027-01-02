@@ -152,7 +152,9 @@ function configure(endpoint: string): void {
 }
 
 function hostOf(conn: Connection): string {
-  return conn.kind === 'tunnel' ? conn.localHost : conn.host
+  if (conn.kind === 'tunnel') return conn.localHost
+  if (conn.kind === 'serial') return conn.path
+  return conn.host
 }
 
 function sampleConnection(id: string, host: string): SshConnection {

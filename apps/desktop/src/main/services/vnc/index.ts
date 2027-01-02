@@ -57,12 +57,28 @@ export interface VncFrame {
   rects: VncFrameRect[]
 }
 
+export interface VncCursorShape {
+  width: number
+  height: number
+  hotspotX: number
+  hotspotY: number
+  /** RGBA 像素（透明像素 alpha=0） */
+  rgba: Uint8Array
+}
+
+export interface VncCursorUpdate {
+  shape?: VncCursorShape | null
+  x?: number
+  y?: number
+}
+
 /** 事件出口（生产 = ctx.emit；测试 = 记录器） */
 export interface VncEventSink {
   state(sessionId: string, state: ConnectionState, message?: string): void
   frame(sessionId: string, frame: VncFrame): void
   clipboard(sessionId: string, text: string): void
   bell(sessionId: string): void
+  cursor(sessionId: string, cursor: VncCursorUpdate): void
   error(sessionId: string, message: string): void
 }
 
@@ -428,6 +444,7 @@ export class VncManager {
               y: rect.y,
               width: rect.width,
               height: rect.height,
+              ...(rect.encoding === undefined ? {} : { encoding: rect.encoding }),
               pixels: USE_BINARY_FRAME_IPC
                 ? new Uint8Array(rect.pixels)
                 : rect.pixels.toString('base64'),
@@ -441,6 +458,23 @@ export class VncManager {
       case 'clipboard':
         if (session.connection.clipboardShare === false) break
         this.sink.clipboard(session.sessionId, event.text)
+        break
+      case 'cursor':
+        this.sink.cursor(session.sessionId, {
+          shape:
+            event.shape === null
+              ? null
+              : {
+                  width: event.shape.width,
+                  height: event.shape.height,
+                  hotspotX: event.shape.hotspotX,
+                  hotspotY: event.shape.hotspotY,
+                  rgba: new Uint8Array(event.shape.rgba),
+                },
+        })
+        break
+      case 'cursorPos':
+        this.sink.cursor(session.sessionId, { x: event.x, y: event.y })
         break
       case 'error':
         this.fail(session, event.message)
@@ -579,6 +613,16 @@ function sinkFromContext(getCtx: () => IpcContext | null): VncEventSink {
     },
     bell: (sessionId) => {
       getCtx()?.emit(Events.VNC_BELL, { sessionId })
+    },
+    cursor: (sessionId, cursor) => {
+      const ctx = getCtx()
+      if (!ctx) return
+      ctx.emit(Events.VNC_CURSOR, {
+        sessionId,
+        ...(cursor.shape !== undefined ? { shape: cursor.shape } : {}),
+        ...(cursor.x !== undefined ? { x: cursor.x } : {}),
+        ...(cursor.y !== undefined ? { y: cursor.y } : {}),
+      })
     },
     error: (sessionId, message) => {
       getCtx()?.emit(Events.VNC_ERROR, { sessionId, message })

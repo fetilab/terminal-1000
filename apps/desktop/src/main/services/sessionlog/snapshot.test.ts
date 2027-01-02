@@ -94,6 +94,8 @@ function makeService(
       enabled: over.enabled ?? true,
       intervalMs: over.intervalMs ?? MIN_INTERVAL_MS,
       autoCompress: over.autoCompress ?? false,
+      autoStart: false,
+      retentionDays: 0,
     }),
     timer,
     ...(over.withClock === false ? {} : { now: clock }),
@@ -131,7 +133,13 @@ describe('录制设置：动作读写 + 间隔下限钳制', () => {
   }
 
   it('默认：不录制 / 5 秒 / 自动压缩开', () => {
-    expect(call('getSettings')).toEqual({ enabled: false, intervalMs: 5000, autoCompress: true })
+    expect(call('getSettings')).toEqual({
+      enabled: false,
+      intervalMs: 5000,
+      autoCompress: true,
+      autoStart: false,
+      retentionDays: 0,
+    })
   })
 
   it('★ 间隔 <1s 被抬到 1s 后持久化（不是原样存进去）', () => {
@@ -152,9 +160,32 @@ describe('录制设置：动作读写 + 间隔下限钳制', () => {
 
   it('只改一个字段时其余保持', () => {
     call('setSettings', { intervalMs: 8000, autoCompress: false })
-    expect(call('getSettings')).toEqual({ enabled: false, intervalMs: 8000, autoCompress: false })
+    expect(call('getSettings')).toEqual({
+      enabled: false,
+      intervalMs: 8000,
+      autoCompress: false,
+      autoStart: false,
+      retentionDays: 0,
+    })
     call('setSettings', { enabled: true })
     expect(call('getSettings')).toMatchObject({ enabled: true, intervalMs: 8000, autoCompress: false })
+  })
+
+  it('autoStart / retentionDays 可读写，retentionDays 超上限被钳到 3650', () => {
+    const saved = call('setSettings', { autoStart: true, retentionDays: 99999 }) as {
+      autoStart?: boolean
+      retentionDays?: number
+    }
+    expect(saved.autoStart).toBe(true)
+    expect(saved.retentionDays).toBe(3650)
+    expect(call('getSettings')).toMatchObject({ autoStart: true, retentionDays: 3650 })
+
+    const reset = call('setSettings', { autoStart: false, retentionDays: -5 }) as {
+      autoStart?: boolean
+      retentionDays?: number
+    }
+    expect(reset.autoStart).toBe(false)
+    expect(reset.retentionDays).toBe(0)
   })
 
   it('录制设置不破坏设置文档的其它分组', () => {

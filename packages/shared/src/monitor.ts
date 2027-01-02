@@ -5,6 +5,8 @@
  * 解析其 JSON 输出。**不需要在远端安装 agent**。
  */
 
+import type { MonitorAlertSettings } from './settings'
+
 /** 监控卡片种类 */
 export type MonitorCardKind = 'system' | 'cpu' | 'memory' | 'network' | 'disk' | 'process' | 'gpu'
 
@@ -209,4 +211,92 @@ export interface AgentProbeInfo {
   needsUpgrade: boolean
   /** 应用期望的代理版本 */
   agentVersion: string
+}
+
+/**
+ * 历史曲线的一个紧凑样本（环形缓冲里每条只保留这几个数）。
+ *
+ * 由 collector 在每次成功快照后追加，容量默认 360 条（快档 3s 采样约 18 分钟），
+ * 旧的样本被环形覆盖。会话停止/断开时随会话状态一起清理。
+ */
+export interface MonitorHistorySample {
+  /** 采样时刻（epoch ms） */
+  t: number
+  /** CPU 总体使用率 0..100 */
+  cpu: number
+  /** 内存使用率 0..100 */
+  memPercent: number
+  /** 所有分区 usedPercent 的最大值 0..100 */
+  diskPercent: number
+  /** 网络接收速率 B/s */
+  rxSpeed: number
+  /** 网络发送速率 B/s */
+  txSpeed: number
+}
+
+/** `monitor.getHistory` 的返回体：samples 按旧 → 新排列 */
+export interface MonitorHistoryResponse {
+  samples: MonitorHistorySample[]
+}
+
+/**
+ * 监控告警设置的兜底默认值。
+ *
+ * 主进程 settings 的默认值之外再留一份：settings 里的 `monitor` 是可选的
+ * （老版本升级上来的文档可能还没有这个键），读取方统一过 `normalizeMonitorAlertSettings`。
+ */
+export const DEFAULT_MONITOR_ALERT_SETTINGS: MonitorAlertSettings = {
+  enabled: false,
+  cpuPercent: 90,
+  memoryPercent: 90,
+  diskPercent: 90,
+  cooldownSeconds: 300,
+}
+
+function normalizeAlertNumber(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const n =
+    typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.round(n)))
+}
+
+/**
+ * 把 undefined / 缺字段 / 脏值统一归一成完整的告警设置。
+ * 阈值钳到 0..100（百分比），冷却钳到 0..86400 秒（0 = 不冷却）。
+ */
+export function normalizeMonitorAlertSettings(
+  input: Partial<MonitorAlertSettings> | null | undefined,
+): MonitorAlertSettings {
+  return {
+    enabled: input?.enabled === true,
+    cpuPercent: normalizeAlertNumber(
+      input?.cpuPercent,
+      DEFAULT_MONITOR_ALERT_SETTINGS.cpuPercent,
+      0,
+      100,
+    ),
+    memoryPercent: normalizeAlertNumber(
+      input?.memoryPercent,
+      DEFAULT_MONITOR_ALERT_SETTINGS.memoryPercent,
+      0,
+      100,
+    ),
+    diskPercent: normalizeAlertNumber(
+      input?.diskPercent,
+      DEFAULT_MONITOR_ALERT_SETTINGS.diskPercent,
+      0,
+      100,
+    ),
+    cooldownSeconds: normalizeAlertNumber(
+      input?.cooldownSeconds,
+      DEFAULT_MONITOR_ALERT_SETTINGS.cooldownSeconds,
+      0,
+      86400,
+    ),
+  }
 }

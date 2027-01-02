@@ -53,7 +53,7 @@ export default function ConnectionsView(): React.JSX.Element {
   const counts = useStore(selectProtocolCounts)
 
   const [importOpen, setImportOpen] = useState(false)
-  const hasAny = counts.ssh + counts.rdp + counts.telnet + counts.tunnel + counts.vnc > 0
+  const hasAny = counts.ssh + counts.rdp + counts.telnet + counts.tunnel + counts.vnc + counts.serial > 0
   const filtered = filter !== '__all__' || query.trim().length > 0
 
   const segments = useMemo(

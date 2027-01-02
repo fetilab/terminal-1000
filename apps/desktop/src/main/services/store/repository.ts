@@ -469,6 +469,13 @@ export class Repository {
     return this.hydrate<Credential>(this.db.get(STORE_KEYS.credential, saved.id)!)
   }
 
+  /** 删除凭证；返回是否真的删掉了 */
+  deleteCredential(id: string): boolean {
+    const exists = this.db.get(STORE_KEYS.credential, id) !== undefined
+    if (exists) this.db.delete(STORE_KEYS.credential, id)
+    return exists
+  }
+
   // ---------------------------------------------------------------- 搜索
 
   /**

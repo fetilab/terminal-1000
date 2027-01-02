@@ -294,6 +294,9 @@ function applyTraySettings(): void {
           markQuitting()
           app.quit()
         },
+        newWindow: () => {
+          createWindow()
+        },
       },
       // 「检查更新」由调用方注入：托盘只放菜单项，业务与设置面板共用同一服务
       () => {
@@ -358,6 +361,10 @@ async function shutdownServices(): Promise<void> {
       // Telnet 是裸 socket，不主动销毁会留下半开连接
       label: '关闭 Telnet 会话',
       run: async () => (await import('./services/telnet')).shutdownTelnet(),
+    },
+    {
+      label: '关闭串口会话',
+      run: async () => (await import('./services/serial')).shutdownSerial(),
     },
     {
       label: '关闭 VNC 会话',

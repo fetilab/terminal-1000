@@ -188,7 +188,7 @@ export function sessionDataListenerCount(sessionId: string): number {
 /** 终端型会话（可接收用户输入的那类） */
 export interface WritableSession {
   sessionId: string
-  kind: 'ssh' | 'pty' | 'telnet'
+  kind: 'ssh' | 'pty' | 'telnet' | 'serial'
   /** 展示名（连接名 / 终端标题），广播界面显示成员用 */
   title: string
   /** 写入用户输入（实现方自己负责按键映射等细节） */

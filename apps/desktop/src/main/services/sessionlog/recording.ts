@@ -31,6 +31,8 @@
 
 import { createWriteStream, createReadStream } from 'node:fs'
 import { stat, unlink } from 'node:fs/promises'
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { join } from 'node:path'
 import { createGunzip, createGzip } from 'node:zlib'
 import { pipeline } from 'node:stream/promises'
 
@@ -45,12 +47,18 @@ export interface RecordingSettings {
   intervalMs: number
   /** 结束录制时自动压缩成 .rec.gz（spec：自动压缩可减少 60-80%） */
   autoCompress: boolean
+  /** 会话建立后自动开始录制（默认 false） */
+  autoStart: boolean
+  /** 录制文件保留天数；0 = 不自动清理 */
+  retentionDays: number
 }
 
 /** spec 规定的最小间隔：1 秒 */
 export const MIN_INTERVAL_MS = 1000
 /** 上限（1 小时）——防止配置成"几乎不写帧"的荒谬值 */
 export const MAX_INTERVAL_MS = 60 * 60 * 1000
+/** 录制保留天数上限（10 年） */
+export const MAX_RETENTION_DAYS = 3650
 
 /**
  * 默认设置。
@@ -61,6 +69,8 @@ export const DEFAULT_RECORDING_SETTINGS: RecordingSettings = {
   enabled: false,
   intervalMs: 5000,
   autoCompress: true,
+  autoStart: false,
+  retentionDays: 0,
 }
 
 /** 把任意外部输入规整成合法设置（间隔夹到 1s..1h；非法字段用默认值） */
@@ -74,7 +84,9 @@ export function normalizeRecordingSettings(
 
   if (typeof raw['enabled'] === 'boolean') out.enabled = raw['enabled']
   if (typeof raw['autoCompress'] === 'boolean') out.autoCompress = raw['autoCompress']
+  if (typeof raw['autoStart'] === 'boolean') out.autoStart = raw['autoStart']
   if (raw['intervalMs'] !== undefined) out.intervalMs = clampInterval(raw['intervalMs'])
+  if (raw['retentionDays'] !== undefined) out.retentionDays = clampRetentionDays(raw['retentionDays'])
 
   return out
 }
@@ -84,6 +96,89 @@ export function clampInterval(value: unknown): number {
   const n = typeof value === 'number' ? value : Number(value)
   if (!Number.isFinite(n)) return DEFAULT_RECORDING_SETTINGS.intervalMs
   return Math.min(MAX_INTERVAL_MS, Math.max(MIN_INTERVAL_MS, Math.trunc(n)))
+}
+
+/** 保留天数钳制：非法/非有限值回落到 0（不清理）；其余截断到 0..3650 */
+export function clampRetentionDays(value: unknown): number {
+  const n = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(n)) return 0
+  return Math.min(MAX_RETENTION_DAYS, Math.max(0, Math.trunc(n)))
+}
+
+// ---------------------------------------------------------------------------
+// 保留清理
+// ---------------------------------------------------------------------------
+
+/** 一份录制在磁盘上的全部派生文件后缀（删除时同一 logId 一起清掉） */
+const LOG_FILE_SUFFIXES = ['.log', '.timing', '.rec', '.rec.gz', '.meta.json', '.cast'] as const
+
+export interface PurgeResult {
+  /** 清理掉的日志份数（每份日志对应一组文件） */
+  removed: number
+}
+
+/**
+ * 按保留天数清理过期的日志/录制文件。
+ *
+ * - `retentionDays` 先过 `clampRetentionDays`；<= 0 表示不清理（返回 `{removed: 0}`）
+ * - 过期判定优先用 `.meta.json` 里的 `startedAt`；元信息缺失/损坏时退回文件 mtime
+ * - 同一 logId 的 `.log/.timing/.rec/.rec.gz/.meta.json/.cast` 一起删除
+ */
+export function purgeExpiredLogs(
+  logDir: string,
+  retentionDays: number,
+  now: number = Date.now(),
+): PurgeResult {
+  const days = clampRetentionDays(retentionDays)
+  if (days <= 0 || !existsSync(logDir)) return { removed: 0 }
+
+  const cutoff = now - days * 86_400_000
+  let entries: string[]
+  try {
+    entries = readdirSync(logDir)
+  } catch {
+    return { removed: 0 }
+  }
+
+  let removed = 0
+  for (const file of entries) {
+    if (!file.endsWith('.meta.json')) continue
+    const logId = file.slice(0, -'.meta.json'.length)
+    if (logId.length === 0) continue
+
+    const metaPath = join(logDir, file)
+    let startedAt = Number.NaN
+    try {
+      const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as { startedAt?: unknown }
+      if (typeof meta.startedAt === 'string') startedAt = Date.parse(meta.startedAt)
+    } catch {
+      /* 元信息损坏：退回到文件 mtime 判定 */
+    }
+    if (!Number.isFinite(startedAt)) {
+      try {
+        startedAt = statSync(metaPath).mtimeMs
+      } catch {
+        continue
+      }
+    }
+    // 未过期（含刚好到期）保留
+    if (startedAt >= cutoff) continue
+
+    let any = false
+    for (const suffix of LOG_FILE_SUFFIXES) {
+      const p = join(logDir, `${logId}${suffix}`)
+      try {
+        if (existsSync(p)) {
+          unlinkSync(p)
+          any = true
+        }
+      } catch {
+        /* 单个文件删不掉不影响同一份日志的其它文件，也不影响其它日志 */
+      }
+    }
+    if (any) removed += 1
+  }
+  return { removed }
 }
 
 // ---------------------------------------------------------------------------

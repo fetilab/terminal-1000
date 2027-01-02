@@ -7,7 +7,7 @@ import { PROTOCOLS, createConnectionLabel, protocolLabel } from './protocolLabel
 
 describe('protocolLabels', () => {
   it('协议清单覆盖全部 ConnectionKind，顺序即协议栏顺序', () => {
-    const kinds: ConnectionKind[] = ['ssh', 'rdp', 'telnet', 'tunnel', 'vnc']
+    const kinds: ConnectionKind[] = ['ssh', 'rdp', 'telnet', 'tunnel', 'vnc', 'serial']
     expect(PROTOCOLS.map((p) => p.value)).toEqual(kinds)
   })
 
@@ -20,6 +20,7 @@ describe('protocolLabels', () => {
 
   it('createConnectionLabel：纯中文协议不留空格', () => {
     expect(createConnectionLabel('tunnel')).toBe('新建隧道连接')
+    expect(createConnectionLabel('serial')).toBe('新建串口连接')
   })
 
   it('protocolLabel：未知 kind 兜底为大写 kind，不出现空串', () => {

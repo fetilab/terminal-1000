@@ -64,6 +64,27 @@ interface FrameMsg {
   rects: FrameRect[]
 }
 
+interface CursorMsg {
+  sessionId: string
+  shape?: {
+    width: number
+    height: number
+    hotspotX: number
+    hotspotY: number
+    rgba: Uint8Array
+  } | null
+  x?: number
+  y?: number
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
 const STATE_LABEL: Record<string, string> = {
   idle: '空闲',
   connecting: '连接中',
@@ -238,6 +259,15 @@ export function VncViewer({
   const imagePoolRef = useRef(new Map<string, ImageData>())
   const coverageRef = useRef<Uint16Array | null>(null)
   const rafRef = useRef(0)
+  /** 远端光标缓存：避免服务端重复发同一形状时每帧重建 canvas/dataURL */
+  const cursorCacheRef = useRef<{
+    width: number
+    height: number
+    hotspotX: number
+    hotspotY: number
+    rgba: Uint8Array
+    dataUrl: string
+  } | null>(null)
 
   const [state, setState] = useState<ConnectionState>('connecting')
   const [message, setMessage] = useState<string | null>(null)
@@ -349,6 +379,63 @@ export function VncViewer({
     [flush],
   )
 
+  /* ── 远端光标（VNC_CURSOR 低频事件） ─────────────── */
+
+  const applyCursor = useCallback((msg: CursorMsg) => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    // 仅 CursorPos（位置）更新：本地鼠标位置更准，忽略
+    if (msg.shape === undefined) return
+    if (msg.shape === null) {
+      cursorCacheRef.current = null
+      canvas.style.cursor = 'crosshair'
+      return
+    }
+    const { width, height, hotspotX, hotspotY } = msg.shape
+    if (width <= 0 || height <= 0) {
+      cursorCacheRef.current = null
+      canvas.style.cursor = 'crosshair'
+      return
+    }
+    const rgba =
+      msg.shape.rgba instanceof Uint8Array ? msg.shape.rgba : new Uint8Array(msg.shape.rgba)
+    const need = width * height * 4
+    if (rgba.length < need) return
+
+    const cached = cursorCacheRef.current
+    const sameShape =
+      cached !== null &&
+      cached.width === width &&
+      cached.height === height &&
+      sameBytes(cached.rgba, rgba.subarray(0, need))
+    let dataUrl: string
+    if (sameShape) {
+      if (cached.hotspotX === hotspotX && cached.hotspotY === hotspotY) return
+      dataUrl = cached.dataUrl
+      cached.hotspotX = hotspotX
+      cached.hotspotY = hotspotY
+    } else {
+      const off = document.createElement('canvas')
+      off.width = width
+      off.height = height
+      const octx = off.getContext('2d')
+      if (!octx) return
+      const img = octx.createImageData(width, height)
+      img.data.set(rgba.subarray(0, need))
+      octx.putImageData(img, 0, 0)
+      dataUrl = off.toDataURL('image/png')
+      cursorCacheRef.current = {
+        width,
+        height,
+        hotspotX,
+        hotspotY,
+        rgba: rgba.slice(0, need),
+        dataUrl,
+      }
+    }
+    canvas.style.cursor = `url("${dataUrl}") ${hotspotX} ${hotspotY}, default`
+  }, [])
+
   /* ── 订阅帧（高频路径，不进 store） ───────────── */
 
   useEffect(() => {
@@ -373,6 +460,20 @@ export function VncViewer({
       setState((prev) => (prev === 'ready' ? prev : 'ready'))
     })
   }, [sessionId, enqueue])
+
+  useEffect(() => {
+    if (!sessionId) return
+    const off = subscribe(Events.VNC_CURSOR, (p: CursorMsg) => {
+      if (p.sessionId !== sessionId) return
+      applyCursor(p)
+    })
+    return () => {
+      off()
+      cursorCacheRef.current = null
+      const canvas = canvasRef.current
+      if (canvas) canvas.style.cursor = ''
+    }
+  }, [sessionId, applyCursor])
 
   useEffect(
     () => () => {

@@ -102,8 +102,8 @@ const layoutSchema = z.object({
 
 const idSchema = z.string().min(1, 'id 不能为空')
 
-const connectionKindSchema = z.enum(['ssh', 'rdp', 'telnet', 'tunnel', 'vnc'])
-const groupKindSchema = z.enum(['ssh', 'rdp', 'telnet', 'tunnel', 'vnc', 'mixed'])
+const connectionKindSchema = z.enum(['ssh', 'rdp', 'telnet', 'tunnel', 'vnc', 'serial'])
+const groupKindSchema = z.enum(['ssh', 'rdp', 'telnet', 'tunnel', 'vnc', 'serial', 'mixed'])
 const storeTypeSchema = z.enum(['local', 'cloud'])
 const authTypeSchema = z.enum(['password', 'privateKey', 'identity', 'keyboardInteractive', 'keyboard'])
 
@@ -151,6 +151,14 @@ const connectionInputSchema = z
       requireField('localPort', '本机监听端口不能为空')
       requireField('remoteHost', '远端地址不能为空')
       requireField('remotePort', '远端端口不能为空')
+      return
+    }
+    if (value.kind === 'serial') {
+      requireField('path', '串口设备路径不能为空')
+      const baud = (value as Record<string, unknown>).baudRate
+      if (typeof baud !== 'number' || !Number.isFinite(baud) || baud <= 0) {
+        ctx.addIssue({ code: 'custom', path: ['baudRate'], message: '波特率必须是正数' })
+      }
       return
     }
 
@@ -431,6 +439,13 @@ export class StoreService {
 
   saveCredential(input: Credential): Credential {
     return this.repo.saveCredential(input, new Date().toISOString())
+  }
+
+  /** 删除凭证；不存在时抛 NOT_FOUND（与 deleteConnection 语义一致） */
+  deleteCredential(id: string): { deleted: boolean } {
+    const deleted = this.repo.deleteCredential(id)
+    if (!deleted) throw AppError.notFound(`凭证不存在: ${id}`)
+    return { deleted }
   }
 
   // --------------------------------------------------------------- 搜索
@@ -771,6 +786,11 @@ export const storeHandlers: Record<string, IpcHandler> = {
   saveCredential: (payload, ctx) => {
     const input = parseInput(credentialInputSchema, payload) as unknown as Credential
     return ensureService(ctx).saveCredential(input)
+  },
+
+  deleteCredential: (payload, ctx) => {
+    const { id } = parseInput(connectionIdSchema, payload)
+    return ensureService(ctx).deleteCredential(id)
   },
 
   // ------------------------------------------------------------- 备份

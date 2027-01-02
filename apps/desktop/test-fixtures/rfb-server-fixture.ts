@@ -20,7 +20,7 @@
  * - VNC 认证：16 字节 challenge → 校验 DES 应答 → SecurityResult（失败带原因文本）
  * - ClientInit(shared) → ServerInit（宽高 + 像素格式 + 桌面名）
  * - SetPixelFormat / SetEncodings（含 TigerVNC QualityLevel/CompressLevel 编码号）
- * - FramebufferUpdateRequest → Raw / CopyRect / DesktopSize / LastRect(0xFFFF 计数)
+ * - FramebufferUpdateRequest → Raw / CopyRect / ZRLE / Cursor / CursorPos / DesktopSize / LastRect(0xFFFF 计数)
  * - Bell / ServerCutText；并记录 ClientCutText / PointerEvent / KeyEvent
  */
 
@@ -38,9 +38,12 @@ const SEC_VNC_AUTH = 2
 
 const ENC_RAW = 0
 const ENC_COPY_RECT = 1
+const ENC_ZRLE = 16
 const ENC_DESKTOP_SIZE = -223
 const ENC_LAST_RECT = -224
 const ENC_EXTENDED_DESKTOP_SIZE = -308
+const ENC_CURSOR = -239
+const ENC_CURSOR_POS = -240
 /** TigerVNC 档位伪编码基址：QualityLevel0..9=-32..-23，CompressLevel0..9=-256..-247 */
 const ENC_QUALITY_LEVEL = -32
 const ENC_COMPRESS_LEVEL = -256
@@ -163,6 +166,89 @@ function solidPixels(width: number, height: number, color: FixtureColor, format:
   throw new Error(`夹具不支持 ${format.bitsPerPixel}bpp 的像素序列化`)
 }
 
+/** 按给定像素格式把 RGB 编码成一个 PIXEL（小端/大端都支持常见 32bpp 与 16bpp） */
+function encodePixelForFormat(format: FixturePixelFormat, r: number, g: number, b: number): Buffer {
+  const bytes = Math.ceil(format.bitsPerPixel / 8)
+  const toMax = (value: number, max: number): number =>
+    Math.max(0, Math.min(max, Math.round((value * max) / 255)))
+  const value =
+    ((toMax(r, format.redMax) << format.redShift) |
+      (toMax(g, format.greenMax) << format.greenShift) |
+      (toMax(b, format.blueMax) << format.blueShift)) >>>
+    0
+  const out = Buffer.alloc(bytes)
+  let v = value
+  if (format.bigEndian) {
+    for (let i = bytes - 1; i >= 0; i -= 1) {
+      out[i] = v & 0xff
+      v = v >>> 8
+    }
+  } else {
+    for (let i = 0; i < bytes; i += 1) {
+      out[i] = v & 0xff
+      v = v >>> 8
+    }
+  }
+  return out
+}
+
+/** ZRLE CPIXEL：32bpp/24 位真彩时取低 3 字节（或高 3 字节） */
+function encodeCpixelForFormat(format: FixturePixelFormat, color: FixtureColor): Buffer {
+  const full = encodePixelForFormat(format, color.r, color.g, color.b)
+  if (format.trueColour && format.bitsPerPixel === 32 && format.depth <= 24) {
+    const mask =
+      (((format.redMax << format.redShift) >>> 0) |
+        ((format.greenMax << format.greenShift) >>> 0) |
+        ((format.blueMax << format.blueShift) >>> 0)) >>>
+      0
+    const bytes = full.length
+    if ((mask & 0xff000000) === 0) return format.bigEndian ? full.subarray(bytes - 3) : full.subarray(0, 3)
+    if ((mask & 0x000000ff) === 0) return format.bigEndian ? full.subarray(0, 3) : full.subarray(1, 4)
+  }
+  return full
+}
+
+/**
+ * 把一段未压缩数据包成 DEFLATE stored blocks（BFINAL=0），末尾附一个空 stored block
+ * 模拟 Z_SYNC_FLUSH 的字节对齐边界。夹具用它构造合法的 ZRLE zlib 流（不依赖 zlib 库的
+ * 一次性接口：同一条连接上的多个 ZRLE 矩形必须共享同一个流）。
+ */
+function storedDeflateChunk(data: Buffer): Buffer {
+  const parts: Buffer[] = []
+  let offset = 0
+  if (data.length === 0) {
+    const empty = Buffer.alloc(5)
+    empty.writeUInt16LE(0, 1)
+    empty.writeUInt16LE(0xffff, 3)
+    return empty
+  }
+  while (offset < data.length) {
+    const len = Math.min(0xffff, data.length - offset)
+    const head = Buffer.alloc(5)
+    head.writeUInt16LE(len, 1)
+    head.writeUInt16LE((~len) & 0xffff, 3)
+    parts.push(head, data.subarray(offset, offset + len))
+    offset += len
+  }
+  const sync = Buffer.alloc(5)
+  sync.writeUInt16LE(0, 1)
+  sync.writeUInt16LE(0xffff, 3)
+  parts.push(sync)
+  return Buffer.concat(parts)
+}
+
+/** ZRLE solid tile payload（64x64 分块） */
+function encodeZrleSolidTiles(width: number, height: number, color: FixtureColor, format: FixturePixelFormat): Buffer {
+  const cpixel = encodeCpixelForFormat(format, color)
+  const parts: Buffer[] = []
+  for (let tileY = 0; tileY < height; tileY += 64) {
+    for (let tileX = 0; tileX < width; tileX += 64) {
+      parts.push(Buffer.from([1]), cpixel)
+    }
+  }
+  return Buffer.concat(parts)
+}
+
 // ---------------------------------------------------------------------------
 // 矩形描述
 // ---------------------------------------------------------------------------
@@ -170,6 +256,19 @@ function solidPixels(width: number, height: number, color: FixtureColor, format:
 export type FixtureRect =
   | { kind: 'raw'; x: number; y: number; width: number; height: number; color: FixtureColor }
   | { kind: 'copyRect'; x: number; y: number; width: number; height: number; srcX: number; srcY: number }
+  | { kind: 'zrle'; x: number; y: number; width: number; height: number; color: FixtureColor }
+  | {
+      kind: 'cursor'
+      hotspotX: number
+      hotspotY: number
+      width: number
+      height: number
+      /** RGBA 像素（alpha 忽略；透明度由 mask 决定） */
+      rgba: Uint8Array
+      /** 每行 ceil(width/8) 字节，bit=1 不透明；缺省全不透明 */
+      mask?: Uint8Array
+    }
+  | { kind: 'cursorPos'; x: number; y: number }
   | { kind: 'desktopSize'; width: number; height: number }
   | {
       kind: 'extendedDesktopSize'
@@ -228,6 +327,8 @@ interface Conn {
   stage: 'version' | 'security' | 'challenge' | 'clientInit' | 'ready' | 'closed'
   challenge: Buffer
   format: FixturePixelFormat
+  /** 该连接是否已写出 ZRLE 的 zlib 流头（zlib 流跨矩形复用） */
+  zrleStarted: boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -370,6 +471,7 @@ export class RfbServerFixture {
       stage: 'version',
       challenge: this.options.challenge ?? DEFAULT_CHALLENGE,
       format: this.options.pixelFormat ?? FIXTURE_FORMAT_32BPP,
+      zrleStarted: false,
     }
     this.conns.add(conn)
     socket.on('data', (chunk) => {
@@ -626,6 +728,49 @@ export class RfbServerFixture {
         parts.push(head, body)
         continue
       }
+      if (rect.kind === 'cursor') {
+        head.writeUInt16BE(rect.hotspotX, 0)
+        head.writeUInt16BE(rect.hotspotY, 2)
+        head.writeUInt16BE(rect.width, 4)
+        head.writeUInt16BE(rect.height, 6)
+        head.writeInt32BE(ENC_CURSOR, 8)
+        const px = Math.ceil(conn.format.bitsPerPixel / 8)
+        const pixels = Buffer.alloc(rect.width * rect.height * px)
+        for (let i = 0; i < rect.width * rect.height; i += 1) {
+          const o = i * 4
+          encodePixelForFormat(conn.format, rect.rgba[o] ?? 0, rect.rgba[o + 1] ?? 0, rect.rgba[o + 2] ?? 0).copy(
+            pixels,
+            i * px,
+          )
+        }
+        const stride = Math.ceil(rect.width / 8)
+        let mask: Buffer
+        if (rect.mask !== undefined) {
+          if (rect.mask.length !== stride * rect.height) {
+            throw new Error(`夹具 cursor mask 长度应为 ${stride * rect.height}，实际 ${rect.mask.length}`)
+          }
+          mask = Buffer.from(rect.mask)
+        } else {
+          mask = Buffer.alloc(stride * rect.height, 0xff)
+          const rem = rect.width % 8
+          if (rem !== 0) {
+            for (let row = 0; row < rect.height; row += 1) {
+              mask[row * stride + stride - 1] = (0xff << (8 - rem)) & 0xff
+            }
+          }
+        }
+        parts.push(head, pixels, mask)
+        continue
+      }
+      if (rect.kind === 'cursorPos') {
+        head.writeUInt16BE(rect.x, 0)
+        head.writeUInt16BE(rect.y, 2)
+        head.writeUInt16BE(0, 4)
+        head.writeUInt16BE(0, 6)
+        head.writeInt32BE(ENC_CURSOR_POS, 8)
+        parts.push(head)
+        continue
+      }
       head.writeUInt16BE(rect.x, 0)
       head.writeUInt16BE(rect.y, 2)
       head.writeUInt16BE(rect.width, 4)
@@ -636,6 +781,15 @@ export class RfbServerFixture {
         src.writeUInt16BE(rect.srcX, 0)
         src.writeUInt16BE(rect.srcY, 2)
         parts.push(head, src)
+      } else if (rect.kind === 'zrle') {
+        head.writeInt32BE(ENC_ZRLE, 8)
+        const payload = encodeZrleSolidTiles(rect.width, rect.height, rect.color, conn.format)
+        const chunk = storedDeflateChunk(payload)
+        const compressed = conn.zrleStarted ? chunk : Buffer.concat([Buffer.from([0x78, 0x01]), chunk])
+        conn.zrleStarted = true
+        const len = Buffer.alloc(4)
+        len.writeUInt32BE(compressed.length, 0)
+        parts.push(head, len, compressed)
       } else {
         head.writeInt32BE(ENC_RAW, 8)
         parts.push(head, solidPixels(rect.width, rect.height, rect.color, conn.format))

@@ -95,6 +95,8 @@ describe('录制设置与间隔钳制', () => {
       enabled: false,
       intervalMs: 5000,
       autoCompress: true,
+      autoStart: false,
+      retentionDays: 0,
     })
   })
 
@@ -115,11 +117,13 @@ describe('录制设置与间隔钳制', () => {
   })
 
   it('normalize 只覆盖出现的字段，其余保持', () => {
-    const base = { enabled: true, intervalMs: 8000, autoCompress: false }
+    const base = { enabled: true, intervalMs: 8000, autoCompress: false, autoStart: false, retentionDays: 0 }
     expect(normalizeRecordingSettings({ intervalMs: 500 }, base)).toEqual({
       enabled: true,
       intervalMs: 1000,
       autoCompress: false,
+      autoStart: false,
+      retentionDays: 0,
     })
     expect(normalizeRecordingSettings(undefined, base)).toEqual(base)
     expect(normalizeRecordingSettings('垃圾', base)).toEqual(base)

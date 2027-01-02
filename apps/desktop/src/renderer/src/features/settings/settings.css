@@ -327,3 +327,37 @@
   padding-top: 0;
   border-top: none;
 }
+
+/* ── 维护面板（更新 / 诊断 / 多窗口） ───────────────────── */
+
+.settings-maintenance {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-maintenance__row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--t1000-border);
+  border-radius: var(--t1000-radius);
+  background: var(--t1000-bg-panel);
+}
+
+.settings-maintenance__title {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.settings-maintenance__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}

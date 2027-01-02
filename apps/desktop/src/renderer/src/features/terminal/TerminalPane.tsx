@@ -168,6 +168,13 @@ function sessionPayload(
   return kind === 'local' ? { ptyId: sessionId, ...extra } : { sessionId, ...extra }
 }
 
+function terminalDomain(kind: TabKind): 'ssh' | 'telnet' | 'serial' | 'pty' {
+  if (kind === 'ssh') return 'ssh'
+  if (kind === 'telnet') return 'telnet'
+  if (kind === 'serial') return 'serial'
+  return 'pty'
+}
+
 
 /**
  * 从剪贴板粘贴到终端。
@@ -524,7 +531,7 @@ export function TerminalPane({ tab, visible }: TerminalPaneProps): React.JSX.Ele
       trackerRef.current.reset()
       trackerRef.current.consume(applied.line)
       closeCompletion()
-      const domain = tab.kind === 'ssh' ? 'ssh' : 'pty'
+      const domain = terminalDomain(tab.kind)
       void invoke(domain, 'write', sessionPayload(tab.kind, tab.sessionId, { data: applied.payload })).catch(
         () => undefined,
       )
@@ -622,7 +629,7 @@ export function TerminalPane({ tab, visible }: TerminalPaneProps): React.JSX.Ele
                 void sendBroadcast(group.groupId, data)
                 return
               }
-              const domain = current.kind === 'ssh' ? 'ssh' : current.kind === 'telnet' ? 'telnet' : 'pty'
+              const domain = terminalDomain(current.kind)
               void invoke(domain, 'write', sessionPayload(current.kind, current.sessionId, { data })).catch(
                 (err: unknown) => {
                   if (writeWarnedRef.current) return
@@ -715,7 +722,7 @@ export function TerminalPane({ tab, visible }: TerminalPaneProps): React.JSX.Ele
           setDims({ cols, rows })
           const current = tabRef.current
           if (!current.sessionId) return
-          const domain = current.kind === 'ssh' ? 'ssh' : 'pty'
+          const domain = terminalDomain(current.kind)
           void invoke(domain, 'resize', sessionPayload(current.kind, current.sessionId, { cols, rows })).catch(
             () => undefined,
           )
@@ -751,7 +758,7 @@ export function TerminalPane({ tab, visible }: TerminalPaneProps): React.JSX.Ele
             return
           }
 
-          const domain = current.kind === 'ssh' ? 'ssh' : current.kind === 'telnet' ? 'telnet' : 'pty'
+          const domain = terminalDomain(current.kind)
           void invoke(domain, 'write', sessionPayload(current.kind, current.sessionId, { data })).catch(
             (err: unknown) => {
               // 终端写入失败是严重状况（用户会以为"键盘坏了"），不能静默：
@@ -1015,6 +1022,12 @@ export function TerminalPane({ tab, visible }: TerminalPaneProps): React.JSX.Ele
     }
     if (tab.kind === 'telnet') {
       return subscribe(Events.TELNET_DATA, (p) => {
+        if (p.sessionId !== sessionId) return
+        writer.push(p.data)
+      })
+    }
+    if (tab.kind === 'serial') {
+      return subscribe(Events.SERIAL_DATA, (p) => {
         if (p.sessionId !== sessionId) return
         writer.push(p.data)
       })
@@ -1320,8 +1333,13 @@ export function TerminalPane({ tab, visible }: TerminalPaneProps): React.JSX.Ele
         id: 'reconnect',
         label: '重新连接终端',
         icon: 'refresh',
-        disabled: tab.kind === 'local',
-        title: tab.kind === 'local' ? '本地终端没有远端会话可重连；请新建一个终端' : undefined,
+        disabled: tab.kind === 'local' || tab.kind === 'serial',
+        title:
+          tab.kind === 'local'
+            ? '本地终端没有远端会话可重连；请新建一个终端'
+            : tab.kind === 'serial'
+              ? '串口连接请关闭后重新打开连接'
+              : undefined,
         onSelect: () => void reconnect(),
       },
       {

@@ -10,7 +10,7 @@
  * - 跳板链逐跳复用，不做重复认证
  */
 
-import { Client, type ConnectConfig, type ClientChannel } from 'ssh2'
+import { Client, type AuthenticationType, type ConnectConfig, type ClientChannel } from 'ssh2'
 import { Socket } from 'node:net'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ConnectionState, SshConnection, SshAuthType } from '@t1000/shared'
@@ -151,6 +151,14 @@ export function assertSshSecretsUsable(conn: SshConnection): void {
   const hasFallback =
     Boolean(conn.password) ||
     order.some((m) => m === 'keyboardInteractive' || m === 'keyboard')
+  // IdentitiesOnly 明确要求「只用连接上显式配置的私钥」，agent 不能顶替私钥：
+  // authType=privateKey 却没有私钥时直接给可行动的错误，而不是等到 ssh2 报认证失败
+  if (conn.identitiesOnly === true && conn.authType === 'privateKey' && !conn.privateKey) {
+    throw AppError.badRequest(
+      '已启用 IdentitiesOnly（仅使用此私钥身份），但这条连接没有配置私钥：' +
+        '请粘贴私钥，或关闭 IdentitiesOnly / 改用其它验证方式',
+    )
+  }
   if (needKey && !hasKey && !hasFallback) {
     throw AppError.badRequest(
       '没有可用的私钥：已保存的私钥缺失或已损坏，请编辑这条连接重新粘贴私钥' +
@@ -159,6 +167,90 @@ export function assertSshSecretsUsable(conn: SshConnection): void {
   }
 }
 
+/**
+ * 组装 ssh2 的认证 / agent 配置（纯函数，便于单测）。
+ *
+ * ssh2 里 agent 有两条互相独立的用途：
+ * 1. 作为认证手段：cfg.agent 存在时 ssh2 的默认认证列表会加入 'agent'，
+ *    并逐个尝试 agent 里的所有密钥；
+ * 2. 作为 ForwardAgent 的来源：cfg.agentForward === true 必须同时有有效的
+ *    cfg.agent（ssh2 在 connect() 里强校验，缺 agent 会直接抛错），
+ *    之后 shell/exec 通道会自动发 auth-agent-req@openssh.com。
+ *
+ * 组合规则：
+ * - IdentitiesOnly：只认可连接上显式配置的 privateKey（含 identity 解析结果），
+ *   用显式 authHandler 把 'agent' 从认证方法里剔除；此时 cfg.agent 仍会因
+ *   ForwardAgent 而保留，但仅用于转发。
+ * - ForwardAgent 但 authType 不是 key 认证：cfg.agent 仅用于转发，同样用显式
+ *   authHandler 保持原有认证顺序（不让 agent 插进来抢认证）。
+ * - 没有 SSH_AUTH_SOCK 的 ForwardAgent：不设 agentForward（否则 ssh2 抛错），
+ *   只记一条 warn，连接照常建立。
+ */
+export function buildSshAuthConfig(
+  conn: SshConnection,
+  resolveIdentity?: SshSessionOptions['resolveIdentity'],
+): Partial<ConnectConfig> {
+  const cfg: Partial<ConnectConfig> = {}
+
+  if (conn.password) cfg.password = conn.password
+  if (conn.privateKey) cfg.privateKey = conn.privateKey
+  if (conn.passphrase) cfg.passphrase = conn.passphrase
+
+  if (conn.authType === 'identity' && conn.identityId && resolveIdentity) {
+    const id = resolveIdentity(conn.identityId)
+    if (id) {
+      if (id.privateKey) cfg.privateKey = id.privateKey
+      if (id.passphrase) cfg.passphrase = id.passphrase
+      if (id.password) cfg.password = id.password
+    }
+  }
+
+  const identitiesOnly = conn.identitiesOnly === true
+  const keyAuthType = conn.authType === 'privateKey' || conn.authType === 'identity'
+  const agentPath = process.env['SSH_AUTH_SOCK']?.trim() || undefined
+
+  // agent 参与认证：沿用既有行为（仅 privateKey/identity 且未开启 IdentitiesOnly）
+  const agentForAuth = !identitiesOnly && keyAuthType && agentPath !== undefined
+
+  // ForwardAgent：cfg.agentForward 依赖有效的 cfg.agent，缺 SSH_AUTH_SOCK 时静默降级
+  if (conn.forwardAgent === true) {
+    if (agentPath !== undefined) {
+      cfg.agent = agentPath
+      cfg.agentForward = true
+    } else {
+      log.warn(
+        `连接 ${conn.name || conn.host} 已启用 ForwardAgent，但本机没有 SSH_AUTH_SOCK，已跳过 agent 转发`,
+      )
+    }
+  }
+
+  if (agentForAuth && agentPath !== undefined && cfg.agent === undefined) {
+    cfg.agent = agentPath
+  }
+
+  // 按 authOrder 排列尝试顺序（ssh2 通过限制可用方法来间接控制）
+  const order = conn.authOrder ?? []
+  if (order.length > 0) {
+    cfg.tryKeyboard = order.includes('keyboardInteractive') || order.includes('keyboard')
+  } else {
+    cfg.tryKeyboard = conn.authType === 'keyboardInteractive' || conn.authType === 'keyboard'
+  }
+
+  // 需要把 'agent' 从认证方法里剔除的情形：
+  // - IdentitiesOnly：无论 cfg.agent 是否存在都显式固定认证列表；
+  // - cfg.agent 存在但只用于转发（authType 非 key 认证）。
+  if (identitiesOnly || (cfg.agent !== undefined && !agentForAuth)) {
+    // 与 ssh2 默认顺序（none → password → publickey → agent → keyboard-interactive）
+    // 一致，只去掉 'agent'，且只列真正可用的方法
+    const methods: AuthenticationType[] = ['none']
+    if (cfg.password !== undefined) methods.push('password')
+    if (cfg.privateKey !== undefined) methods.push('publickey')
+    if (cfg.tryKeyboard) methods.push('keyboard-interactive')
+    cfg.authHandler = methods
+  }
+
+  return cfg
+}
 export class SshSession {
   readonly sessionId: string
   readonly connection: SshConnection
@@ -311,37 +403,7 @@ export class SshSession {
 
   /** 组装认证配置，按 authOrder 决定优先级 */
   private buildAuthConfig(): Partial<ConnectConfig> {
-    const conn = this.connection
-    const cfg: Partial<ConnectConfig> = {}
-
-    if (conn.password) cfg.password = conn.password
-    if (conn.privateKey) cfg.privateKey = conn.privateKey
-    if (conn.passphrase) cfg.passphrase = conn.passphrase
-
-    if (conn.authType === 'identity' && conn.identityId && this.options.resolveIdentity) {
-      const id = this.options.resolveIdentity(conn.identityId)
-      if (id) {
-        if (id.privateKey) cfg.privateKey = id.privateKey
-        if (id.passphrase) cfg.passphrase = id.passphrase
-        if (id.password) cfg.password = id.password
-      }
-    }
-
-    // agent 认证：环境变量指向的 agent socket
-    const agent = process.env['SSH_AUTH_SOCK']
-    if (agent && (conn.authType === 'privateKey' || conn.authType === 'identity')) {
-      cfg.agent = agent
-    }
-
-    // 按 authOrder 排列尝试顺序（ssh2 通过限制可用方法来间接控制）
-    const order = conn.authOrder ?? []
-    if (order.length > 0) {
-      cfg.tryKeyboard = order.includes('keyboardInteractive') || order.includes('keyboard')
-    } else {
-      cfg.tryKeyboard = conn.authType === 'keyboardInteractive' || conn.authType === 'keyboard'
-    }
-
-    return cfg
+    return buildSshAuthConfig(this.connection, this.options.resolveIdentity)
   }
 
   private buildAlgorithmConfig(): Partial<ConnectConfig> {

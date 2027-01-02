@@ -139,6 +139,7 @@ export const SECTION_CONSUMERS: Record<string, string> = {
     'lib/store 订阅 hotkey 事件 + features/settings/HotkeysEditor 编辑绑定；' +
     '实际按键分发在主进程 hotkey 服务（渲染层只负责展示与编辑）',
   vault: '动作型 section（创建/修改主密码、锁定）—— 见 features/settings/VaultSettings.tsx 与 lib/vault.ts',
+  keys: 'features/settings/KeyManagerPanel.tsx（SSH 密钥生成/导入、凭证库、known_hosts 指纹管理）',
 }
 
 /**
@@ -159,6 +160,7 @@ export const PENDING_CONSUMERS: Record<string, string> = {
   'app.openAtLogin': 'services/system applyRuntimeSettings() → app.setLoginItemSettings；设置写入后经 IPC 钩子立即重应用',
   'app.confirmOnClose': 'main/index.ts 窗口 close 处理器 → dialog.showMessageBox（默认落在「取消」，避免误关）',
   'app.hardwareAcceleration': 'services/system applyEarlySettings() → app.disableHardwareAcceleration()（**必须在 ready 之前**，故需重启生效）',
+  'app.autoReconnect': 'lib/store.ts scheduleReconnectForSession() → 已就绪会话意外断开/失败时读取本项，false 禁用自动重连（最多 3 次退避）',
   'app.dailyBackup': 'services/system startDailyBackup() → 启动后 1 分钟首备、之后每 24 小时；未解锁时明确跳过',
 
   // ── 锁定与备份 ──

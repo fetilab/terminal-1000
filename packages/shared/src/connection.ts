@@ -5,7 +5,7 @@
  */
 
 /** 连接协议种类 */
-export type ConnectionKind = 'ssh' | 'rdp' | 'telnet' | 'tunnel' | 'vnc'
+export type ConnectionKind = 'ssh' | 'rdp' | 'telnet' | 'tunnel' | 'vnc' | 'serial'
 
 /** SSH 认证方式：5 态，含引用式 identity。 */
 export type SshAuthType =
@@ -127,6 +127,10 @@ export interface SshConnection {
   identityId?: string
   /** 认证顺序 */
   authOrder?: SshAuthType[]
+  /** 连接建立后转发本机 ssh-agent（对应 ssh_config 的 ForwardAgent yes） */
+  forwardAgent?: boolean
+  /** 仅使用连接上显式配置的私钥身份，不额外尝试 ssh-agent 里的其它密钥（IdentitiesOnly yes） */
+  identitiesOnly?: boolean
   note?: string
   /** 跳板机链路，按顺序连接，第一项最先连（上限 20） */
   jumpChain?: JumpHop[]
@@ -286,8 +290,42 @@ export interface VncConnection {
   updatedAt: string
 }
 
+/** 串口连接（USB-TTL / 开发板控制台 / 网络设备 Console） */
+export interface SerialConnection {
+  kind: 'serial'
+  id: string
+  name: string
+  groupId?: string
+  /** 串口设备路径：Linux /dev/ttyUSB0、/dev/ttyACM0；macOS /dev/cu.usbserial-*；Windows COM3 */
+  path: string
+  /** 波特率（如 9600 / 115200 / 921600） */
+  baudRate: number
+  /** 数据位，默认 8 */
+  dataBits?: 5 | 6 | 7 | 8
+  /** 停止位，默认 1 */
+  stopBits?: 1 | 2
+  /** 校验位，默认 none */
+  parity?: 'none' | 'odd' | 'even' | 'mark' | 'space'
+  /** 流控，默认 none */
+  flowControl?: 'none' | 'rtscts' | 'xonxoff'
+  /** 终端显示编码，默认 utf-8 */
+  encoding?: TerminalEncoding
+  /** 本地回显（设备不回显时使用），默认 false */
+  localEcho?: boolean
+  note?: string
+  storeType?: StoreType
+  createdAt: string
+  updatedAt: string
+}
+
 /** 任意连接 */
-export type Connection = SshConnection | RdpConnection | TelnetConnection | TunnelConnection | VncConnection
+export type Connection =
+  | SshConnection
+  | RdpConnection
+  | TelnetConnection
+  | TunnelConnection
+  | VncConnection
+  | SerialConnection
 
 /** 存储位置：本地库 / 云端仓库 */
 export type StoreType = 'local' | 'cloud'

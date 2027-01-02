@@ -34,6 +34,7 @@ import {
 } from '../../lib/store'
 import { Switch, TextInput } from '../../components/Form'
 import { Section } from '../../components/Button'
+import { invoke } from '../../lib/ipc'
 import { ReplayPlayer } from './ReplayPlayer'
 import './sessionlog.css'
 
@@ -116,7 +117,13 @@ export function SessionLogSidebar(): React.JSX.Element {
 
 /* ── 内容查看器 ───────────────────────────────── */
 
-function Viewer({ log }: { log: RecordingSummary }): React.JSX.Element {
+function Viewer({
+  log,
+  onExport,
+}: {
+  log: RecordingSummary
+  onExport: (log: RecordingSummary) => void
+}): React.JSX.Element {
   const [page, setPage] = useState<LogReadResult | null>(null)
   const [loading, setLoading] = useState(false)
   const scrollerRef = useRef<HTMLPreElement | null>(null)
@@ -175,6 +182,15 @@ function Viewer({ log }: { log: RecordingSummary }): React.JSX.Element {
           {formatDate(log.startedAt)}
           {log.stoppedAt ? ` → ${formatDate(log.stoppedAt)}` : ''}
         </span>
+        <Button
+          size="sm"
+          variant="ghost"
+          icon="download"
+          title="导出为 asciinema v2 .cast 文件"
+          onClick={() => onExport(log)}
+        >
+          导出 .cast
+        </Button>
         <IconButton icon="refresh" label="重新从尾部加载" onClick={() => void load({ fromEnd: true })} />
       </div>
 
@@ -241,6 +257,29 @@ export default function SessionLogView(): React.JSX.Element {
   const selected = logs.find((l) => l.logId === selectedId) ?? null
   const replayTarget = logs.find((l) => l.logId === replayId) ?? null
 
+  const exportCast = useCallback(async (log: RecordingSummary): Promise<void> => {
+    try {
+      const res = await invoke<
+        'sessionlog',
+        'exportCast',
+        { logId: string },
+        { path: string; bytes: number; events: number; durationMs: number }
+      >('sessionlog', 'exportCast', { logId: log.logId })
+      toast.ok(`已导出 .cast：${res.path}（${res.events} 个事件，${formatBytes(res.bytes)}）`)
+      try {
+        await invoke<'app', 'showItemInFolder', { path: string }, { shown: boolean }>(
+          'app',
+          'showItemInFolder',
+          { path: res.path },
+        )
+      } catch {
+        /* 打开所在目录只是便利，失败不影响导出结果 */
+      }
+    } catch (err) {
+      toast.error(`导出 .cast 失败：${err instanceof Error ? err.message : String(err)}`)
+    }
+  }, [])
+
   return (
     <main className="content" aria-label="会话日志">
       <div className="t-toolbar">
@@ -290,6 +329,16 @@ export default function SessionLogView(): React.JSX.Element {
               <div className="t-field__hint">实测可减少约 89% 体积，代价是停止时多等一点。</div>
             </div>
             <div className="settings-switch-row">
+              <Switch
+                checked={recording.autoStart === true}
+                onChange={(v) => void saveRecordingSettings({ autoStart: v })}
+                label="新会话自动开始录制"
+              />
+              <div className="t-field__hint">
+                开启后，会话收到第一段输出时自动开始记录；是否生成可回放快照仍由「允许录制」决定。
+              </div>
+            </div>
+            <div className="settings-switch-row">
               <label className="t-field__label" htmlFor="rec-interval">快照间隔 (ms)</label>
               <TextInput
                 id="rec-interval"
@@ -299,6 +348,21 @@ export default function SessionLogView(): React.JSX.Element {
                 onChange={(e) => void saveRecordingSettings({ intervalMs: Number(e.target.value) || 1000 })}
               />
               <div className="t-field__hint">最小 1000ms；填更小的值会被自动抬到 1000。</div>
+            </div>
+            <div className="settings-switch-row">
+              <label className="t-field__label" htmlFor="rec-retention">保留天数</label>
+              <TextInput
+                id="rec-retention"
+                type="number"
+                mono
+                value={String(recording.retentionDays ?? 0)}
+                onChange={(e) =>
+                  void saveRecordingSettings({ retentionDays: Math.max(0, Math.trunc(Number(e.target.value) || 0)) })
+                }
+              />
+              <div className="t-field__hint">
+                0 = 不自动清理；启动与每次开始录制前会删除超过该天数的录制文件（上限 3650 天）。
+              </div>
             </div>
           </div>
         </>
@@ -342,6 +406,15 @@ export default function SessionLogView(): React.JSX.Element {
                 </div>
                 <div className="log-item__actions">
                   <IconButton
+                    icon="download"
+                    label={`导出 ${log.title} 为 .cast`}
+                    size={12}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void exportCast(log)
+                    }}
+                  />
+                  <IconButton
                     icon="eye"
                     label={
                       log.hasRecording
@@ -380,7 +453,7 @@ export default function SessionLogView(): React.JSX.Element {
               onClose={() => setReplayId(null)}
             />
           ) : selected ? (
-            <Viewer log={selected} key={selected.logId} />
+            <Viewer log={selected} key={selected.logId} onExport={(log) => void exportCast(log)} />
           ) : (
             <EmptyState
               icon="search"

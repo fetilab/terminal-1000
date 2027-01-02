@@ -19,6 +19,7 @@ import {
   type RfbSocket,
   type VncEventSink,
   type VncFrame,
+  type VncCursorUpdate,
   type VncTimer,
 } from './index'
 import { PREFERRED_PIXEL_FORMAT, encodePixelFormat, vncEncryptChallenge } from './rfb'
@@ -97,6 +98,7 @@ interface Recorder extends VncEventSink {
   frames: Array<{ sessionId: string; frame: VncFrame }>
   clips: Array<{ sessionId: string; text: string }>
   bells: string[]
+  cursors: Array<{ sessionId: string; cursor: VncCursorUpdate }>
   errors: Array<{ sessionId: string; message: string }>
 }
 
@@ -105,18 +107,21 @@ function recorder(): Recorder {
   const frames: Recorder['frames'] = []
   const clips: Recorder['clips'] = []
   const bells: string[] = []
+  const cursors: Recorder['cursors'] = []
   const errors: Recorder['errors'] = []
   return {
     states,
     frames,
     clips,
     bells,
+    cursors,
     errors,
     state: (sessionId, state, message) =>
       states.push(message === undefined ? { sessionId, state } : { sessionId, state, message }),
     frame: (sessionId, frame) => frames.push({ sessionId, frame }),
     clipboard: (sessionId, text) => clips.push({ sessionId, text }),
     bell: (sessionId) => bells.push(sessionId),
+    cursor: (sessionId, cursor) => cursors.push({ sessionId, cursor }),
     error: (sessionId, message) => errors.push({ sessionId, message }),
   }
 }

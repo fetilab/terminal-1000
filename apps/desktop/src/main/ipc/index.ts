@@ -42,6 +42,7 @@ export function registerAllHandlers(): void {
     (await import('../services/sessionlog')).sessionlogHandlers,
   )
   registerLazyDomain('telnet', async () => (await import('../services/telnet')).telnetHandlers)
+  registerLazyDomain('serial', async () => (await import('../services/serial')).serialHandlers)
   registerLazyDomain('vnc', async () => (await import('../services/vnc')).vncHandlers)
   registerLazyDomain('rdp', async () => (await import('../services/rdp')).rdpHandlers)
   registerLazyDomain('broadcast', async () =>

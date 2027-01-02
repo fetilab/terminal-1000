@@ -27,7 +27,9 @@ const HOME = '/home/tester'
  * 所以不能直接 `conn.host`。统一走这个收窄 helper——项目里 sync.test.ts 也是这么做的。
  */
 function hostOf(conn: Connection): string {
-  return conn.kind === 'tunnel' ? conn.localHost : conn.host
+  if (conn.kind === 'tunnel') return conn.localHost
+  if (conn.kind === 'serial') return conn.path
+  return conn.host
 }
 
 /** 构造 parse+build 的便捷入口 */

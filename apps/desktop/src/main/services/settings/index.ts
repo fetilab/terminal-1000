@@ -14,6 +14,7 @@
 import { z } from 'zod'
 import {
   Events,
+  DEFAULT_MONITOR_ALERT_SETTINGS,
   type AiSettings,
   type AppSettings,
   type CompletionSettings,
@@ -66,6 +67,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   hardwareAcceleration: true,
   // 每日自动备份默认开启：这是**数据安全**项，默认保护更划算
   dailyBackup: true,
+  // 连接意外断开后自动重连（SSH / RDP / VNC / 串口）
+  autoReconnect: true,
 }
 
 export const DEFAULT_SECURITY_SETTINGS: SecuritySettings = {
@@ -223,6 +226,7 @@ export const DEFAULT_HIGHLIGHTS: HighlightRule[] = [
 
 export const DEFAULT_HOTKEYS: HotkeyBinding[] = [
   { id: 'hk-new-tab', command: 'terminal.newTab', accelerator: 'Ctrl+Shift+T', global: false, enabled: true },
+  { id: 'hk-new-window', command: 'app.newWindow', accelerator: 'Ctrl+Shift+N', global: false, enabled: true },
   { id: 'hk-close-tab', command: 'terminal.closeTab', accelerator: 'Ctrl+Shift+W', global: false, enabled: true },
   { id: 'hk-find', command: 'terminal.find', accelerator: 'Ctrl+Shift+F', global: false, enabled: true },
   { id: 'hk-clear', command: 'terminal.clear', accelerator: 'Ctrl+Shift+L', global: false, enabled: true },
@@ -330,6 +334,7 @@ export function defaultSettings(): Settings {  return {
     transfer: { ...DEFAULT_TRANSFER_SETTINGS },
     hotkeys: DEFAULT_HOTKEYS.map((k) => ({ ...k })),
     sync: structuredClone(DEFAULT_SYNC_SETTINGS),
+    monitor: { ...DEFAULT_MONITOR_ALERT_SETTINGS },
   }
 }
 
@@ -625,7 +630,7 @@ const getSchema = z.object({
 
 const resetSchema = z.object({
   /** 只重置某一棵子树；不传则全量重置 */
-  section: z.enum(['app', 'terminal', 'termStyle', 'completion', 'highlights', 'ai', 'transfer', 'hotkeys', 'sync']).optional(),
+  section: z.enum(['app', 'terminal', 'termStyle', 'completion', 'highlights', 'ai', 'transfer', 'hotkeys', 'sync', 'monitor']).optional(),
 })
 
 export const settingsHandlers: Record<string, IpcHandler> = {

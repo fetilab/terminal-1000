@@ -23,6 +23,7 @@ export const IPC_DOMAINS = [
   'telnet',
   'vnc',
   'rdp',
+  'serial',
   'monitor',
   'notes',
   'completion',
@@ -118,6 +119,10 @@ export const Actions = {
     'compileBackgroundScript',
     // 动态背景：列出内置脚本名（设置下拉用）
     'listBackgroundScripts',
+    /** 打开一个新的应用窗口 */
+    'newWindow',
+    /** 导出诊断包（脱敏设置 + 日志摘要 + 环境信息） */
+    'exportDiagnostics',
   ] as const,
 
   store: [
@@ -145,6 +150,8 @@ export const Actions = {
     'deleteLayout',
     'listCredentials',
     'saveCredential',
+    /** 删除一个已保存的登录凭证 */
+    'deleteCredential',
   ] as const,
 
 
@@ -161,6 +168,12 @@ export const Actions = {
     'setEncoding',
     /** 读取交互式 shell 的当前目录（来自 OSC 7；未知时 cwd 为 null） */
     'getCwd',
+    /** 生成一对 SSH 密钥（返回公钥 + 私钥文本，不落盘） */
+    'generateKeyPair',
+    /** 列出已记住的主机指纹（known hosts） */
+    'listKnownHosts',
+    /** 忘记某个已记住的主机指纹 */
+    'forgetKnownHost',
   ] as const,
 
   sftp: [
@@ -236,6 +249,15 @@ export const Actions = {
     'stats',
   ] as const,
 
+  serial: [
+    /** 枚举本机可用串口设备 */
+    'listPorts',
+    'open',
+    'close',
+    'write',
+    'resize',
+  ] as const,
+
   monitor: [
     'start',
     'stop',
@@ -243,6 +265,8 @@ export const Actions = {
     'listCards',
     'setCards',
     'refresh',
+    /** 读取某会话最近一段时间的指标历史（用于曲线图） */
+    'getHistory',
     /** 远端常驻代理（经 SSH 隧道采集）：探测 / 安装 / 停止 / 卸载 / 拒绝 */
     'probeAgent',
     'installAgent',
@@ -297,6 +321,8 @@ export const Actions = {
     /** 录制设置（间隔/自动压缩/是否录制） */
     'getSettings',
     'setSettings',
+    /** 把某场录制导出为 asciinema .cast 文本 */
+    'exportCast',
   ] as const,
 
   /**
@@ -370,6 +396,8 @@ export const Actions = {
     'check',
     /** 用系统浏览器打开下载页（不自动下载/安装） */
     'openDownload',
+    /** 下载当前平台对应的安装包并校验 SHA256SUMS（保存到下载目录） */
+    'download',
   ] as const,
 
   system: [

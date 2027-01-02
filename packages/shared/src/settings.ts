@@ -53,6 +53,8 @@ export interface AppSettings {
   hardwareAcceleration: boolean
   /** 每日自动备份（保留 N 天，见 security.backupRetentionDays） */
   dailyBackup: boolean
+  /** 连接意外断开后自动重连（SSH / RDP / VNC / 串口） */
+  autoReconnect?: boolean
 }
 
 /** 终端外观与行为 */
@@ -343,6 +345,10 @@ export interface RecordingSettings {
   intervalMs: number
   /** 结束录制时自动 gzip 压缩（实测可减少约 89% 体积） */
   autoCompress: boolean
+  /** 会话建立后自动开始录制（默认 false） */
+  autoStart?: boolean
+  /** 录制文件保留天数；0 或未设 = 不自动清理 */
+  retentionDays?: number
 }
 
 /** 回放的一帧：距录制开始的毫秒偏移 + 该时刻的输出增量 */
@@ -413,6 +419,20 @@ export interface SecuritySettings {
   backupRetentionDays: number
 }
 
+/** 服务器监控告警阈值设置 */
+export interface MonitorAlertSettings {
+  /** 是否启用告警（默认 false） */
+  enabled: boolean
+  /** CPU 使用率阈值（0–100） */
+  cpuPercent: number
+  /** 内存使用率阈值（0–100） */
+  memoryPercent: number
+  /** 磁盘使用率阈值（0–100） */
+  diskPercent: number
+  /** 同一会话/同一指标两次告警的最小间隔（秒） */
+  cooldownSeconds: number
+}
+
 export interface Settings {
   app: AppSettings
   terminal: TerminalSettings
@@ -426,6 +446,8 @@ export interface Settings {
   /** 安全与锁屏 */
   security?: SecuritySettings
   sync: SyncSettings
+  /** 服务器监控告警阈值 */
+  monitor?: MonitorAlertSettings
 }
 
 /** 设置键路径（用于 get/set 单点读写），形如 'terminal.fontSize' */

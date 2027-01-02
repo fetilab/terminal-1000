@@ -2,13 +2,14 @@
 // Copyright (C) 2026 terminal-1000 contributors
 
 import { app, BrowserWindow, dialog, shell } from 'electron'
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { cpus } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { AppError, parseInput } from '../../errors'
 import type { IpcHandler } from '../router'
 import { pingMany, pingTarget } from '../../services/net/ping'
-import { getMainWindow } from '../../window'
+import { createWindow, getMainWindow } from '../../window'
 
 const openExternalSchema = z.object({
   url: z.string().url(),
@@ -296,5 +297,82 @@ export const appHandlers: Record<string, IpcHandler> = {
     app.relaunch()
     app.exit(0)
     return { relaunching: true }
+  },
+
+  /** 打开一个新的应用窗口 */
+  newWindow: () => {
+    createWindow()
+    return { created: true }
+  },
+
+  /**
+   * 导出诊断包：环境信息 + 脱敏后的设置 + 最近日志尾部。
+   *
+   * 安全约束：设置里的所有机密键（password/token/secret/apiKey/privateKey/passphrase/pin/cookie）
+   * 递归替换为 '***'；不读取连接数据库内容。
+   */
+  exportDiagnostics: async (_payload, ctx) => {
+    const redactKey = /pass(word|phrase)?|token|secret|api[-_]?key|private[-_]?key|pin|cookie|authorization/i
+    const sanitize = (value: unknown, depth = 0): unknown => {
+      if (depth > 8) return '[too-deep]'
+      if (Array.isArray(value)) return value.map((v) => sanitize(v, depth + 1))
+      if (value !== null && typeof value === 'object') {
+        const out: Record<string, unknown> = {}
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+          out[k] = redactKey.test(k) ? '***' : sanitize(v, depth + 1)
+        }
+        return out
+      }
+      return value
+    }
+    let settings: unknown = null
+    try {
+      const mod = await import('../../services/settings')
+      settings = sanitize(mod.getSettings())
+    } catch (err) {
+      settings = { error: String(err) }
+    }
+    const logTails: Array<{ file: string; lines: number; text: string }> = []
+    try {
+      const files = readdirSync(ctx.paths.logDir)
+        .filter((f) => f.endsWith('.log'))
+        .map((f) => ({ f, mtime: statSync(join(ctx.paths.logDir, f)).mtimeMs }))
+        .sort((a, b) => b.mtime - a.mtime)
+        .slice(0, 3)
+      for (const item of files) {
+        const text = readFileSync(join(ctx.paths.logDir, item.f), 'utf8')
+        const lines = text.split('\n')
+        logTails.push({ file: item.f, lines: Math.min(300, lines.length), text: lines.slice(-300).join('\n') })
+      }
+    } catch {
+      /* 日志目录不可读时仍导出其余内容 */
+    }
+    const report = {
+      generatedAt: new Date().toISOString(),
+      app: {
+        name: app.getName(),
+        version: app.getVersion(),
+        electron: process.versions.electron,
+        chrome: process.versions.chrome,
+        node: process.versions.node,
+      },
+      system: {
+        platform: process.platform,
+        arch: process.arch,
+        release: process.getSystemVersion?.() ?? '',
+        locale: app.getLocale(),
+        cpus: cpus().length,
+      },
+      paths: ctx.paths,
+      settings,
+      logs: logTails,
+    }
+    const dir = join(app.getPath('userData'), 'diagnostics')
+    mkdirSync(dir, { recursive: true })
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const file = join(dir, `diagnostics-${stamp}.json`)
+    const body = JSON.stringify(report, null, 2)
+    writeFileSync(file, body, 'utf8')
+    return { path: file, bytes: Buffer.byteLength(body), logs: logTails.length, redacted: true }
   },
 }

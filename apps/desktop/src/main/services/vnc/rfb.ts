@@ -14,7 +14,7 @@
  * - ClientInit（shared 标志）→ ServerInit（宽高 + 像素格式 + 桌面名）
  * - 像素格式：统一请求 32bpp true colour（redShift0/greenShift8/blueShift16，与 RGBA 字节序一致）
  *   服务端给别的格式时用 SetPixelFormat 请求转换，而不是自己解析各种古怪格式
- * - 编码：Raw / CopyRect / Hextile（解码）+ DesktopSize / LastRect 伪编码
+ * - 编码：Raw / CopyRect / Hextile / ZRLE（解码）+ DesktopSize / Cursor / CursorPos / LastRect 伪编码
  * - 输入：PointerEvent / KeyEvent（X11 keysym）/ ClientCutText
  *
  * ★ 为什么自己实现 DES（而不是用 node:crypto 的 des-ecb）：
@@ -30,6 +30,8 @@
  *   （bit0↔bit7 …）。这是 RFB 实现最经典的错误：不反转时服务端只会回
  *   "认证失败"，看起来像密码错，极难排查。`rfb.test.ts` 里有独立实现的位序校验。
  */
+
+import { readWirePixelRgb, decodeZrleTiles, ZrleInflater } from './zrle'
 
 // ---------------------------------------------------------------------------
 // 常量
@@ -49,9 +51,13 @@ export const SECURITY_RESULT_FAILED = 1
 export const ENCODING_RAW = 0
 export const ENCODING_COPY_RECT = 1
 export const ENCODING_HEXTILE = 5
+export const ENCODING_ZRLE = 16
 /** 伪编码（负数用 int32 表示） */
 export const PSEUDO_ENCODING_DESKTOP_SIZE = -223
 export const PSEUDO_ENCODING_LAST_RECT = -224
+/** Cursor：服务端发送光标像素 + bitmask；CursorPos：只报告光标位置（无负载） */
+export const PSEUDO_ENCODING_CURSOR = -239
+export const PSEUDO_ENCODING_CURSOR_POS = -240
 /**
  * ExtendedDesktopSize（TigerVNC / RFC 扩展）：服务端通过一个伪矩形通告当前多屏布局，
  * 也用来回应客户端的 SetDesktopSize 请求。与旧的 DesktopSize(-223) 不同，它把
@@ -84,6 +90,12 @@ export const SERVER_CUT_TEXT = 3
  * 远端长度字段不可信：没有上限时一个畸形报文就能让主进程分配几个 GB。
  */
 export const MAX_RFB_STRING_BYTES = 8 * 1024 * 1024
+
+/** 单个 ZRLE 矩形压缩数据长度上限（防御畸形长度字段） */
+export const MAX_ZRLE_COMPRESSED_BYTES = 64 * 1024 * 1024
+
+/** 光标伪矩形的单边尺寸上限（真实光标远小于此，只用于防止畸形包打爆内存） */
+export const MAX_CURSOR_DIMENSION = 1024
 
 /** 一帧最多多少矩形（防御畸形报文） */
 /**
@@ -468,15 +480,24 @@ export interface RfbRect {
   width: number
   height: number
   encoding: number
-  /** Raw / Hextile：32bpp BGRA 像素（长度 = width*height*pixelSize） */
+  /** Raw / Hextile / ZRLE：32bpp RGBA 像素（长度 = width*height*pixelSize） */
   pixels?: Buffer
   /**
-   * Electron 转发模式：未解码的线缆矩形数据（Raw 或 Hextile）。
+   * Electron 转发模式：未解码的线缆矩形数据（Raw 或 Hextile；ZRLE 在主进程解码）。
    * 由渲染层解码，避免主进程做 4MB 像素展开 + IPC 拷贝。
    */
   data?: Buffer
   /** CopyRect：源矩形左上角 */
   copyFrom?: { x: number; y: number }
+}
+
+export interface RfbCursorShape {
+  width: number
+  height: number
+  hotspotX: number
+  hotspotY: number
+  /** RGBA（透明像素 alpha=0；不透明 alpha=255） */
+  rgba: Buffer
 }
 
 /** ExtendedDesktopSize 伪矩形里的一块屏幕（16 字节） */
@@ -513,6 +534,8 @@ export type RfbEvent =
     }
   | { type: 'bell' }
   | { type: 'clipboard'; text: string }
+  | { type: 'cursor'; shape: RfbCursorShape | null }
+  | { type: 'cursorPos'; x: number; y: number }
   | { type: 'error'; message: string }
 
 // ---------------------------------------------------------------------------
@@ -598,7 +621,7 @@ export interface RfbProtocolOptions {
   qualityLevel?: number
   /** 压缩强度 0..9 → CompressLevel 伪编码 */
   compressionLevel?: number
-  /** 期望的客户端编码列表（默认 CopyRect + Hextile + Raw） */
+  /** 期望的客户端编码列表（默认 CopyRect + ZRLE + Hextile + Raw） */
   encodings?: readonly number[]
   /**
    * true 时不在此处解码 Raw/Hextile，而是把线缆数据放进 rect.data 交给渲染层。
@@ -636,6 +659,8 @@ export class RfbProtocol {
   private screenLayouts: RfbScreenLayout[] = []
   /** 最近一次 EDS 的 result（0=成功；失败时保留错误码；从未收到为 null） */
   private lastDesktopSizeResultValue: number | null = null
+  /** ZRLE 的 zlib 流按连接复用（跨矩形保持解压窗口） */
+  private readonly zrleInflater = new ZrleInflater()
 
   constructor(private readonly options: RfbProtocolOptions = {}) {}
 
@@ -1084,6 +1109,10 @@ export class RfbProtocol {
     const unknownRectCount = rectCount === 0xffff
 
     const rects: RfbRect[] = []
+    /** ZRLE 解码要等整帧字节都到齐后再按顺序喂给跨矩形 zlib 流，避免分片重试重复消费 */
+    const pendingZrle: Array<{ index: number; width: number; height: number; compressed: Buffer }> = []
+    /** 光标事件同样等整帧完整后再发，避免半截帧重试时重复派发 */
+    const pendingCursor: RfbEvent[] = []
     /**
      * 未知个数时靠 LastRect 结束；`limit` 只是**安全阀**，避免畸形流把内存打爆。
      *
@@ -1164,6 +1193,49 @@ export class RfbProtocol {
         break
       }
 
+      if (encoding === PSEUDO_ENCODING_CURSOR) {
+        if (width === 0 || height === 0) {
+          pendingCursor.push({ type: 'cursor', shape: null })
+          continue
+        }
+        if (width > MAX_CURSOR_DIMENSION || height > MAX_CURSOR_DIMENSION) {
+          events.push({ type: 'error', message: `光标尺寸异常: ${width}x${height}` })
+          this.phase = 'closed'
+          return 'ok'
+        }
+        const px = pixelSize(this.format)
+        const maskStride = Math.ceil(width / 8)
+        const pixelsLength = width * height * px
+        const payloadLength = pixelsLength + maskStride * height
+        if (!reader.need(payloadLength)) return RfbProtocol.incomplete()
+        const payload = reader.bytes(payloadLength)
+        const rgba = Buffer.alloc(width * height * 4)
+        for (let row = 0; row < height; row += 1) {
+          const maskRow = pixelsLength + row * maskStride
+          for (let col = 0; col < width; col += 1) {
+            const pixelIndex = row * width + col
+            const [r, g, b] = readWirePixelRgb(payload, pixelIndex * px, this.format)
+            const opaque =
+              (payload[maskRow + (col >> 3)]! & (0x80 >> (col & 7))) !== 0
+            const o = pixelIndex * 4
+            rgba[o] = r
+            rgba[o + 1] = g
+            rgba[o + 2] = b
+            rgba[o + 3] = opaque ? 255 : 0
+          }
+        }
+        pendingCursor.push({
+          type: 'cursor',
+          shape: { width, height, hotspotX: x, hotspotY: y, rgba },
+        })
+        continue
+      }
+
+      if (encoding === PSEUDO_ENCODING_CURSOR_POS) {
+        pendingCursor.push({ type: 'cursorPos', x, y })
+        continue
+      }
+
       if (encoding === ENCODING_RAW) {
         const size = width * height * pixelSize(this.format)
         if (!reader.need(size)) return RfbProtocol.incomplete()
@@ -1198,6 +1270,21 @@ export class RfbProtocol {
         continue
       }
 
+      if (encoding === ENCODING_ZRLE) {
+        if (!reader.need(4)) return RfbProtocol.incomplete()
+        const compressedLength = reader.u32()
+        if (compressedLength > MAX_ZRLE_COMPRESSED_BYTES) {
+          events.push({ type: 'error', message: `ZRLE 压缩数据长度异常: ${compressedLength}` })
+          this.phase = 'closed'
+          return 'ok'
+        }
+        if (!reader.need(compressedLength)) return RfbProtocol.incomplete()
+        const compressed = reader.bytes(compressedLength)
+        rects.push({ x, y, width, height, encoding })
+        pendingZrle.push({ index: rects.length - 1, width, height, compressed })
+        continue
+      }
+
       events.push({ type: 'error', message: `不支持的编码: ${encoding}（矩形 ${x},${y} ${width}x${height}）` })
       this.phase = 'closed'
       return 'ok'
@@ -1213,6 +1300,26 @@ export class RfbProtocol {
       this.phase = 'closed'
       return 'ok'
     }
+
+    // 整帧已到齐：再按顺序喂入 ZRLE 的 zlib 流并展开像素
+    if (pendingZrle.length > 0) {
+      try {
+        for (const item of pendingZrle) {
+          const maxOutput = Math.max(65536, item.width * item.height * 4 + 65536)
+          const inflated = this.zrleInflater.decompress(item.compressed, maxOutput)
+          const pixels = decodeZrleTiles(inflated, item.width, item.height, this.format)
+          rects[item.index] = { ...rects[item.index]!, pixels }
+        }
+      } catch (err) {
+        events.push({
+          type: 'error',
+          message: `ZRLE 解码失败：${err instanceof Error ? err.message : String(err)}`,
+        })
+        this.phase = 'closed'
+        return 'ok'
+      }
+    }
+    for (const ev of pendingCursor) events.push(ev)
 
     const screen = this.screen
     events.push({
@@ -1268,7 +1375,12 @@ export class RfbProtocol {
    */
   private queueSetEncodings(): void {
     const items: Buffer[] = []
-    const encodings = this.options.encodings ?? [ENCODING_COPY_RECT, ENCODING_HEXTILE, ENCODING_RAW]
+    const encodings = this.options.encodings ?? [
+      ENCODING_COPY_RECT,
+      ENCODING_ZRLE,
+      ENCODING_HEXTILE,
+      ENCODING_RAW,
+    ]
 
     for (const encoding of encodings) {
       const buf = Buffer.alloc(4)
@@ -1289,6 +1401,8 @@ export class RfbProtocol {
     // 同时广告 ExtendedDesktopSize：拿到服务端支持的信号后才能发 SetDesktopSize 改分辨率
     items.push(pseudoEncoding(PSEUDO_ENCODING_EXTENDED_DESKTOP_SIZE))
     items.push(pseudoEncoding(PSEUDO_ENCODING_LAST_RECT))
+    items.push(pseudoEncoding(PSEUDO_ENCODING_CURSOR))
+    items.push(pseudoEncoding(PSEUDO_ENCODING_CURSOR_POS))
 
     const count = items.length
     const header = Buffer.alloc(4)

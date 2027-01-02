@@ -10,6 +10,7 @@ export const PROTOCOLS: ReadonlyArray<{ value: ConnectionKind; label: string }> 
   { value: 'telnet', label: 'Telnet' },
   { value: 'tunnel', label: '隧道' },
   { value: 'vnc', label: 'VNC' },
+  { value: 'serial', label: '串口' },
 ]
 
 /** 协议显示名；未知 kind 兜底为大写 kind，避免界面出现空串。 */

@@ -15,7 +15,7 @@
 
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ConnectionState, VncConnection } from '@t1000/shared'
-import { VncManager, type VncEventSink, type VncFrame } from './index'
+import { VncManager, type VncCursorUpdate, type VncEventSink, type VncFrame } from './index'
 import { RfbServerFixture, type FixtureRect } from '../../../../test-fixtures/rfb-server-fixture'
 
 // ---------------------------------------------------------------------------
@@ -52,6 +52,7 @@ interface Harness {
   frames: VncFrame[]
   bells: number
   clipboards: string[]
+  cursors: VncCursorUpdate[]
   errors: string[]
 }
 
@@ -67,6 +68,7 @@ function connectTo(fixture: RfbServerFixture, patch: Partial<VncConnection> = {}
   const states: Harness['states'] = []
   const frames: VncFrame[] = []
   const clipboards: string[] = []
+  const cursors: VncCursorUpdate[] = []
   const errors: string[] = []
   const harness: Harness = {
     manager: undefined as unknown as VncManager,
@@ -75,6 +77,7 @@ function connectTo(fixture: RfbServerFixture, patch: Partial<VncConnection> = {}
     frames,
     bells: 0,
     clipboards,
+    cursors,
     errors,
   }
 
@@ -90,6 +93,9 @@ function connectTo(fixture: RfbServerFixture, patch: Partial<VncConnection> = {}
     },
     bell() {
       harness.bells += 1
+    },
+    cursor(_id, cursor) {
+      cursors.push(cursor)
     },
     error(_id, message) {
       errors.push(message)
@@ -114,6 +120,11 @@ async function waitFor(predicate: () => boolean, what: string, timeoutMs = 5_000
 
 function isTerminal(state: ConnectionState): boolean {
   return state === 'failed' || state === 'disconnected'
+}
+
+function frameRectBytes(pixels: string | Uint8Array | undefined): Buffer {
+  if (pixels === undefined) return Buffer.alloc(0)
+  return typeof pixels === 'string' ? Buffer.from(pixels, 'base64') : Buffer.from(pixels)
 }
 
 /** 把若干帧矩形合成到 RGBA 画布（BGRA → RGBA 换位；CopyRect 从画布自身搬运） */
@@ -205,8 +216,8 @@ describe('VNC 端到端（进程内 RFB 服务端夹具，默认运行）', () =
     expect(fixture.clientInitShared).toEqual([true])
     expect(h.errors).toEqual([])
 
-    // SetEncodings：Raw / CopyRect / Hextile + DesktopSize / ExtendedDesktopSize / LastRect 伪编码
-    expect(fixture.requestedEncodings).toEqual([1, 5, 0, -223, -308, -224])
+    // SetEncodings：CopyRect / ZRLE / Hextile / Raw + DesktopSize / ExtendedDesktopSize / LastRect / Cursor / CursorPos
+    expect(fixture.requestedEncodings).toEqual([1, 16, 5, 0, -223, -308, -224, -239, -240])
     // 首次请求是整屏非增量
     expect(fixture.fbUpdateRequests[0]).toEqual({
       incremental: false,
@@ -341,7 +352,7 @@ describe('VNC 端到端（进程内 RFB 服务端夹具，默认运行）', () =
     const h = connectTo(fixture, { authType: 'none', qualityLevel: 7, compressionLevel: 3 })
     await waitFor(() => fixture.requestedEncodings.length > 0, 'SetEncodings')
 
-    expect(fixture.requestedEncodings).toEqual([1, 5, 0, -25, -253, -223, -308, -224])
+    expect(fixture.requestedEncodings).toEqual([1, 16, 5, 0, -25, -253, -223, -308, -224, -239, -240])
     expect(fixture.encodingLevels).toEqual([
       { encoding: -32, value: 7 },
       { encoding: -256, value: 3 },
@@ -529,5 +540,99 @@ describe('VNC 端到端（进程内 RFB 服务端夹具，默认运行）', () =
     fixture.dropConnections()
     await waitFor(() => h.states.some((s) => s.state === 'disconnected'), 'disconnected')
     expect(h.states.some((s) => s.state === 'failed')).toBe(false)
+  })
+
+  it('ZRLE：夹具发送 solid-tile ZRLE，多帧共享 zlib 流，主进程解成 RGBA 像素', async () => {
+    const fixture = await RfbServerFixture.start({ width: 80, height: 70, autoRespond: 0 })
+    fixtures.push(fixture)
+
+    const h = connectTo(fixture, { authType: 'none' })
+    await waitFor(() => h.states.some((s) => s.state === 'ready'), 'ready')
+    // 等客户端发完 SetPixelFormat/SetEncodings（夹具据此切到 32bpp RGBA 格式）
+    await waitFor(() => fixture.requestedEncodings.length > 0, 'SetEncodings')
+
+    fixture.sendUpdate([
+      { kind: 'zrle', x: 0, y: 0, width: 80, height: 70, color: { r: 0x12, g: 0x34, b: 0x56 } },
+    ])
+    await waitFor(() => h.frames.length >= 1, '第一帧 ZRLE')
+    const first = h.frames[0]!
+    expect(first.framebufferWidth).toBe(80)
+    expect(first.framebufferHeight).toBe(70)
+    expect(first.rects).toHaveLength(1)
+    const rect = first.rects[0]!
+    expect(rect.encoding).toBe(16)
+    expect(rect.data).toBeUndefined()
+    const bytes = frameRectBytes(rect.pixels)
+    expect(bytes).toHaveLength(80 * 70 * 4)
+    for (const [x, y] of [
+      [0, 0],
+      [63, 0],
+      [64, 0],
+      [0, 64],
+      [64, 64],
+      [79, 69],
+    ] as const) {
+      const o = (y * 80 + x) * 4
+      expect(Array.from(bytes.subarray(o, o + 4))).toEqual([0x12, 0x34, 0x56, 255])
+    }
+
+    // 第二条 ZRLE 矩形：同一个连接复用同一个 zlib 流
+    fixture.sendUpdate([
+      { kind: 'zrle', x: 10, y: 10, width: 8, height: 8, color: { r: 0xaa, g: 0xbb, b: 0xcc } },
+    ])
+    await waitFor(() => h.frames.length >= 2, '第二帧 ZRLE')
+    const second = h.frames[1]!.rects[0]!
+    expect(second.encoding).toBe(16)
+    const bytes2 = frameRectBytes(second.pixels)
+    expect(Array.from(bytes2.subarray(0, 4))).toEqual([0xaa, 0xbb, 0xcc, 255])
+    expect(h.errors).toEqual([])
+  })
+
+  it('Cursor/CursorPos：生成透明 mask 的 rgba、坐标事件、不进 rects；0x0 恢复默认', async () => {
+    const fixture = await RfbServerFixture.start({ width: 32, height: 24, autoRespond: 0 })
+    fixtures.push(fixture)
+
+    const h = connectTo(fixture, { authType: 'none' })
+    await waitFor(() => h.states.some((s) => s.state === 'ready'), 'ready')
+    await waitFor(() => fixture.requestedEncodings.length > 0, 'SetEncodings')
+
+    const rgba = Buffer.from([
+      255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
+      255, 255, 255, 255, 255, 255, 0, 255, 0, 255, 255, 255,
+    ])
+    const mask = Buffer.from([0xa0, 0x60])
+    fixture.sendUpdate([
+      { kind: 'cursor', hotspotX: 4, hotspotY: 6, width: 3, height: 2, rgba, mask },
+      { kind: 'cursorPos', x: 10, y: 20 },
+      { kind: 'raw', x: 0, y: 0, width: 2, height: 2, color: { r: 1, g: 2, b: 3 } },
+    ])
+    await waitFor(() => h.cursors.length >= 2 && h.frames.length >= 1, 'cursor 事件')
+
+    const shapeUpdate = h.cursors.find((c) => c.shape !== undefined)
+    expect(shapeUpdate?.shape).not.toBeNull()
+    const shape = shapeUpdate!.shape!
+    expect(shape.width).toBe(3)
+    expect(shape.height).toBe(2)
+    expect(shape.hotspotX).toBe(4)
+    expect(shape.hotspotY).toBe(6)
+    expect(Array.from(shape.rgba.subarray(0, 4))).toEqual([255, 0, 0, 255])
+    expect(Array.from(shape.rgba.subarray(4, 8))).toEqual([0, 255, 0, 0])
+    expect(Array.from(shape.rgba.subarray(8, 12))).toEqual([0, 0, 255, 255])
+    expect(Array.from(shape.rgba.subarray(12, 16))).toEqual([255, 255, 255, 0])
+    expect(Array.from(shape.rgba.subarray(16, 20))).toEqual([255, 255, 0, 255])
+    expect(Array.from(shape.rgba.subarray(20, 24))).toEqual([0, 255, 255, 255])
+    expect(h.cursors.some((c) => c.x === 10 && c.y === 20)).toBe(true)
+
+    // 光标伪矩形不进入帧矩形列表
+    expect(h.frames[0]!.rects).toHaveLength(1)
+    expect(h.frames[0]!.rects[0]!.x).toBe(0)
+    expect(h.frames[0]!.rects[0]!.width).toBe(2)
+
+    // 0x0 光标 → shape=null（渲染层恢复 crosshair）
+    fixture.sendUpdate([
+      { kind: 'cursor', hotspotX: 0, hotspotY: 0, width: 0, height: 0, rgba: new Uint8Array(0) },
+    ])
+    await waitFor(() => h.cursors.some((c) => c.shape === null), 'shape=null')
+    expect(h.errors).toEqual([])
   })
 })

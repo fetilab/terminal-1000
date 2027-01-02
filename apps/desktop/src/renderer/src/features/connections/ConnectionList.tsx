@@ -34,6 +34,7 @@ const KIND_ICON: Record<UiConnection['kind'], IconName> = {
   telnet: 'server',
   tunnel: 'route',
   vnc: 'eye',
+  serial: 'terminal',
 }
 
 const KIND_LABEL: Record<UiConnection['kind'], string> = {
@@ -42,6 +43,7 @@ const KIND_LABEL: Record<UiConnection['kind'], string> = {
   telnet: 'Telnet',
   tunnel: '隧道',
   vnc: 'VNC',
+  serial: '串口',
 }
 
 const STATE_TEXT: Record<string, string> = {

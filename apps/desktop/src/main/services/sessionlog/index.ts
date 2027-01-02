@@ -42,6 +42,7 @@ import {
   RecordingWriter,
   clampInterval,
   normalizeRecordingSettings,
+  purgeExpiredLogs,
   readRecordingLines,
   type RecordingSettings,
   type RecordingSummary,
@@ -50,7 +51,13 @@ import { AppError, parseInput } from '../../errors'
 import type { IpcContext, IpcHandler } from '../../ipc/router'
 import { readRecordingSettings, updateRecordingSettings } from '../settings'
 import { createLogger } from '../../logger'
-import { subscribeSessionClosed, subscribeSessionData } from '../session-registry'
+import {
+  getSession,
+  getWritable,
+  subscribeAllSessionData,
+  subscribeSessionClosed,
+  subscribeSessionData,
+} from '../session-registry'
 
 const log = createLogger('sessionlog')
 
@@ -96,6 +103,17 @@ function safeFileSegment(raw: string, fallback: string): string {
     .slice(0, 60)
     .trim()
   return cleaned.length > 0 ? cleaned : fallback
+}
+
+/** logId 只能是单段文件名（不允许路径分隔符 / 穿越 / 控制字符） */
+function isSafeLogId(logId: string): boolean {
+  return (
+    logId.length > 0 &&
+    !logId.includes('/') &&
+    !logId.includes('\\') &&
+    !logId.includes('..') &&
+    !/[\u0000-\u001f]/.test(logId)
+  )
 }
 
 function timestamp(d = new Date()): string {
@@ -179,11 +197,14 @@ export class SessionLogService {
       throw AppError.conflict('该会话已在录制中')
     }
 
+    const settings = this.recordingSettings()
+    // 每次开始新录制前按保留天数清理一次（retentionDays 0 时内部直接返回）
+    this.purgeExpired(settings)
+
     const logId = `${timestamp()}-${safeFileSegment(title ?? sessionId, 'session')}-${sessionId.slice(0, 8)}`
     const logPath = join(this.logDir, `${logId}.log`)
     const timingPath = join(this.logDir, `${logId}.timing`)
 
-    const settings = this.recordingSettings()
     // 「是否录制终端数据」= 是否产生快照；调用方也可按会话显式要求
     const wantSnapshot = settings.enabled || startOptions.snapshot === true
     const recPath = join(this.logDir, `${logId}.rec`)
@@ -407,6 +428,32 @@ export class SessionLogService {
     })
   }
 
+  /** 该会话当前是否正在录制（自动开始用，避免重复 start 抛 CONFLICT） */
+  isRecording(sessionId: string): boolean {
+    return this.recordings.has(sessionId)
+  }
+
+  /**
+   * 按当前设置的 retentionDays 清理过期录制文件。
+   * 保留天数 <= 0 表示不清理；返回清理掉的日志份数。
+   */
+  purgeExpired(settings: RecordingSettings = this.recordingSettings()): { removed: number } {
+    try {
+      const result = purgeExpiredLogs(
+        this.logDir,
+        settings.retentionDays,
+        this.options.now?.() ?? Date.now(),
+      )
+      if (result.removed > 0) {
+        log.info(`按保留 ${settings.retentionDays} 天清理了 ${result.removed} 份过期录制`)
+      }
+      return result
+    } catch (err) {
+      log.warn('清理过期录制失败', err)
+      return { removed: 0 }
+    }
+  }
+
   /** 列出已保存的日志（按开始时间倒序） */
   list(): Array<
     LogMeta & {
@@ -593,11 +640,158 @@ export class SessionLogService {
 
   /** 找到某场录制的快照文件（优先压缩版）；没有则报 NOT_FOUND */
   private locateRecording(logId: string): { filePath: string; compressed: boolean } {
+    const found = this.locateRecordingOptional(logId)
+    if (found === null) throw AppError.notFound(`该录制没有快照数据: ${logId}`)
+    return found
+  }
+
+  /** 找快照文件（只有 .rec 或 .rec.gz 时才返回，否则 null） */
+  private locateRecordingOptional(logId: string): { filePath: string; compressed: boolean } | null {
     const gz = join(this.logDir, `${logId}.rec.gz`)
     if (existsSync(gz)) return { filePath: gz, compressed: true }
     const rec = join(this.logDir, `${logId}.rec`)
     if (existsSync(rec)) return { filePath: rec, compressed: false }
-    throw AppError.notFound(`该录制没有快照数据: ${logId}`)
+    return null
+  }
+
+  private readMetaSafe(logId: string): Partial<LogMeta> {
+    try {
+      const raw = readFileSync(join(this.logDir, `${logId}.meta.json`), 'utf8')
+      const parsed = JSON.parse(raw) as unknown
+      return typeof parsed === 'object' && parsed !== null ? (parsed as Partial<LogMeta>) : {}
+    } catch {
+      return {}
+    }
+  }
+
+  /**
+   * 导出为 asciinema v2 .cast 文件（`<logDir>/<logId>.cast`）。
+   *
+   * 数据源优先级：
+   * 1. `.rec` / `.rec.gz` 快照帧（自带时间戳，最准确）；
+   * 2. 否则用 `.timing`（每段偏移 + 字符数）切分 `.log` 还原时间线；
+   * 3. 都没有时间线时把整份日志作为 0ms 的一个事件；日志为空则只写 header。
+   *
+   * 输出格式（asciinema v2）：
+   * - 第一行 JSON header：`{version:2,width,height,timestamp,title}`
+   * - 之后每行 `[timeSec, "o", data]`，timeSec 单调不减并保留 6 位小数
+   */
+  async exportCast(logId: string): Promise<{
+    path: string
+    bytes: number
+    events: number
+    durationMs: number
+  }> {
+    if (!isSafeLogId(logId)) throw AppError.notFound(`日志不存在: ${logId}`)
+    const meta = this.readMetaSafe(logId)
+    const rec = this.locateRecordingOptional(logId)
+    const logPath = join(this.logDir, `${logId}.log`)
+    const hasLog = existsSync(logPath)
+    if (rec === null && !hasLog) throw AppError.notFound(`日志不存在: ${logId}`)
+
+    interface RawEvent {
+      timeMs: number
+      data: string
+    }
+    let title = typeof meta.title === 'string' && meta.title.length > 0 ? meta.title : logId
+    let startedAtMs = typeof meta.startedAt === 'string' ? Date.parse(meta.startedAt) : Number.NaN
+    let cols: number | undefined
+    let rows: number | undefined
+    const events: RawEvent[] = []
+
+    if (rec !== null) {
+      await readRecordingLines(
+        rec.filePath,
+        (line) => {
+          if (line.kind === 'header') {
+            if (line.header.title.length > 0) title = line.header.title
+            const parsed = Date.parse(line.header.startedAt)
+            if (Number.isFinite(parsed)) startedAtMs = parsed
+            if (line.header.cols !== undefined) cols = line.header.cols
+            if (line.header.rows !== undefined) rows = line.header.rows
+            return
+          }
+          if (line.frame.d.length > 0) {
+            events.push({ timeMs: line.frame.t, data: line.frame.d })
+          }
+        },
+        rec.compressed,
+      )
+    } else {
+      let logText = ''
+      try {
+        logText = readFileSync(logPath, 'utf8')
+      } catch {
+        logText = ''
+      }
+      const timing: Array<{ t: number; n: number }> = []
+      const timingPath = join(this.logDir, `${logId}.timing`)
+      if (existsSync(timingPath)) {
+        try {
+          for (const raw of readFileSync(timingPath, 'utf8').split('\n')) {
+            const trimmed = raw.trim()
+            if (trimmed.length === 0) continue
+            const obj = JSON.parse(trimmed) as { t?: unknown; n?: unknown }
+            if (
+              typeof obj.t === 'number' &&
+              typeof obj.n === 'number' &&
+              Number.isFinite(obj.t) &&
+              Number.isFinite(obj.n) &&
+              obj.n > 0
+            ) {
+              timing.push({ t: Math.max(0, obj.t), n: Math.trunc(obj.n) })
+            }
+          }
+        } catch {
+          /* 时间线损坏：退化为整段日志一个事件 */
+        }
+      }
+      if (timing.length > 0 && logText.length > 0) {
+        let cursor = 0
+        for (const entry of timing) {
+          if (cursor >= logText.length) break
+          const piece = logText.slice(cursor, cursor + entry.n)
+          cursor += entry.n
+          if (piece.length > 0) events.push({ timeMs: entry.t, data: piece })
+        }
+        if (cursor < logText.length) {
+          // 时间线没覆盖到的尾巴（中途崩溃缺最后一条）：挂在最后一个时间戳之后
+          const lastT = events.length > 0 ? events[events.length - 1]!.timeMs : 0
+          events.push({ timeMs: lastT, data: logText.slice(cursor) })
+        }
+      } else if (logText.length > 0) {
+        events.push({ timeMs: 0, data: logText })
+      }
+    }
+
+    const headerTimestamp = Number.isFinite(startedAtMs)
+      ? Math.floor(startedAtMs / 1000)
+      : Math.floor(Date.now() / 1000)
+    const width = cols !== undefined && cols > 0 ? Math.trunc(cols) : 80
+    const height = rows !== undefined && rows > 0 ? Math.trunc(rows) : 24
+    const header = { version: 2, width, height, timestamp: headerTimestamp, title }
+
+    const lines: string[] = [JSON.stringify(header)]
+    let lastSec = 0
+    let durationMs = 0
+    for (const event of events) {
+      const ms = Number.isFinite(event.timeMs) ? Math.max(0, event.timeMs) : 0
+      let sec = Math.max(lastSec, ms / 1000)
+      sec = Math.round(sec * 1e6) / 1e6
+      if (sec < lastSec) sec = lastSec
+      lastSec = sec
+      if (ms > durationMs) durationMs = ms
+      lines.push(`[${sec.toFixed(6)}, "o", ${JSON.stringify(event.data)}]`)
+    }
+    const content = `${lines.join('\n')}\n`
+    const castPath = join(this.logDir, `${logId}.cast`)
+    writeFileSync(castPath, content, 'utf8')
+    return {
+      path: castPath,
+      bytes: Buffer.byteLength(content, 'utf8'),
+      events: events.length,
+      durationMs,
+    }
   }
 
   remove(logId: string): { deleted: boolean } {
@@ -662,6 +856,69 @@ function updateRecordingSettingsFromSettings(
 
 /** 单例创建时挂一次"会话关闭"订阅（只挂一次，避免重复注册） */
 let closedWired = false
+/** 单例创建时挂一次"所有会话输出"订阅（自动开始用，只挂一次） */
+let autoStartWired = false
+/** 已经由自动开始逻辑处理过的会话（只认每个会话的第一个数据块） */
+const autoStartSeen = new Set<string>()
+
+/** 自动开始时给录制取的标题：终端标题 > 用户@主机 > sessionId */
+function autoStartLabel(sessionId: string): string {
+  const writable = getWritable(sessionId)
+  if (writable?.title) return writable.title
+  const handle = getSession(sessionId)
+  if (handle) return `${handle.username}@${handle.host}`
+  return sessionId
+}
+
+/**
+ * 自动开始录制：收到某会话的第一段输出时，如果设置里 autoStart=true 且该会话
+ * 尚未在录制，则调用 service.start。任何失败（含竞态下的 CONFLICT）都不向外抛。
+ *
+ * 快照是否产出仍遵循 start 的原逻辑（settings.enabled 或显式 snapshot），
+ * 与手动开始录制保持一致的语义。
+ */
+function tryAutoStart(sessionId: string, chunk: string): void {
+  if (chunk.length === 0) return
+  const svc = service
+  if (!svc) return
+  if (autoStartSeen.has(sessionId)) return
+  autoStartSeen.add(sessionId)
+
+  let settings: RecordingSettings
+  try {
+    settings = svc.recordingSettings()
+  } catch {
+    return
+  }
+  if (settings.autoStart !== true) return
+  if (svc.isRecording(sessionId)) return
+  try {
+    svc.start(sessionId, autoStartLabel(sessionId))
+    log.info(`自动开始录制会话 ${sessionId}（autoStart=true）`)
+  } catch (err) {
+    // 竞态下可能已被手动启动 → CONFLICT：吞掉，绝不影响会话输出分发
+    if (!svc.isRecording(sessionId)) log.warn('自动开始录制失败', err)
+  }
+}
+
+/** 挂载一次性运行时订阅（会话关闭收尾 + 自动开始），重复调用幂等 */
+function wireRuntime(): void {
+  if (!closedWired) {
+    // 走中立契约订阅：不依赖 ssh 服务反过来调用我们。
+    // 会话断开后必须收尾，否则写入流会一直挂着（句柄泄漏）。
+    subscribeSessionClosed((sessionId) => {
+      autoStartSeen.delete(sessionId)
+      service?.stopBySession(sessionId)
+    })
+    closedWired = true
+  }
+  if (!autoStartWired) {
+    subscribeAllSessionData((sessionId, chunk) => {
+      tryAutoStart(sessionId, chunk)
+    })
+    autoStartWired = true
+  }
+}
 
 export function getSessionLogService(logDir: string): SessionLogService {
   if (!service) {
@@ -670,14 +927,9 @@ export function getSessionLogService(logDir: string): SessionLogService {
       // 延迟到调用时读取，避免模块加载期就去碰 store。
       loadSettings: () => readRecordingSettingsFromSettings(),
     })
-    if (!closedWired) {
-      // 走中立契约订阅：不依赖 ssh 服务反过来调用我们。
-      // 会话断开后必须收尾，否则写入流会一直挂着（句柄泄漏）。
-      subscribeSessionClosed((sessionId) => {
-        service?.stopBySession(sessionId)
-      })
-      closedWired = true
-    }
+    wireRuntime()
+    // 启动时按保留天数清理一次过期录制（retentionDays=0 时不清理）
+    service.purgeExpired()
   }
   return service
 }
@@ -685,6 +937,11 @@ export function getSessionLogService(logDir: string): SessionLogService {
 /** 测试用 */
 export function _setSessionLogService(next: SessionLogService | null): void {
   service = next
+  if (next === null) {
+    autoStartSeen.clear()
+  } else {
+    wireRuntime()
+  }
 }
 
 const startSchema = z.object({
@@ -717,6 +974,8 @@ const replaySchema = z.object({
   limit: z.number().int().min(1).max(20000).optional(),
 })
 
+const exportCastSchema = z.object({ logId: z.string().min(1) })
+
 const recordingSettingsSchema = z.object({
   /** 是否录制终端数据 */
   enabled: z.boolean().optional(),
@@ -724,6 +983,10 @@ const recordingSettingsSchema = z.object({
   intervalMs: z.number().int().optional(),
   /** 停止录制时自动压缩 */
   autoCompress: z.boolean().optional(),
+  /** 会话收到第一段输出时自动开始录制 */
+  autoStart: z.boolean().optional(),
+  /** 录制保留天数；0 = 不自动清理 */
+  retentionDays: z.number().int().optional(),
 })
 
 export const sessionlogHandlers: Record<string, IpcHandler> = {
@@ -774,6 +1037,12 @@ export const sessionlogHandlers: Record<string, IpcHandler> = {
       ...(toMs === undefined ? {} : { toMs }),
       ...(limit === undefined ? {} : { limit }),
     })
+  },
+
+  /** 导出为 asciinema v2 .cast 文件 */
+  exportCast: (payload, ctx: IpcContext) => {
+    const { logId } = parseInput(exportCastSchema, payload)
+    return getSessionLogService(ctx.paths.sessionLogDir).exportCast(logId)
   },
 
   /** 读录制设置（间隔下限、自动压缩、是否录制） */

@@ -19,6 +19,7 @@ import type { ExecResult } from '../session-registry'
 import {
   MonitorCollector,
   defaultSettings,
+  type CollectorAlertOptions,
   type CollectorClock,
   type CollectorEvents,
   type CollectorTransport,
@@ -185,7 +186,7 @@ function recorder(): Recorded {
   }
 }
 
-function setup(): {
+function setup(options: CollectorAlertOptions = {}): {
   clock: ManualClock
   transport: FakeTransport
   rec: Recorded
@@ -194,7 +195,7 @@ function setup(): {
   const clock = new ManualClock()
   const transport = new FakeTransport()
   const rec = recorder()
-  const collector = new MonitorCollector(transport, rec.events, clock)
+  const collector = new MonitorCollector(transport, rec.events, clock, options)
   return { clock, transport, rec, collector }
 }
 
@@ -859,5 +860,141 @@ describe('Windows 平台（PowerShell 采集）', () => {
     expect(transport.calls[0]?.command).toBe(detectPlatformCommand())
     expect(transport.collects).toHaveLength(1)
     expect(rec.snapshots[0]?.snapshot.cpu?.usage).toBe(5)
+  })
+})
+
+describe('历史曲线与告警', () => {
+  const HIGH_STDOUT = JSON.stringify({
+    system: { hostname: 'hot-host' },
+    cpu: { usage: 95, cores: [{ index: 0, usage: 95 }] },
+    memory: { totalBytes: 100, usedBytes: 92, freeBytes: 8 },
+    network: { interfaces: [], rxTotalBytes: 0, txTotalBytes: 0, rxSpeed: 0, txSpeed: 0 },
+    disk: {
+      partitions: [
+        { mount: '/', totalBytes: 100, usedBytes: 85, availableBytes: 15, usedPercent: 85 },
+      ],
+      readSpeed: 0,
+      writeSpeed: 0,
+    },
+  })
+
+  it('成功快照追加历史样本（旧 → 新），支持 limit，stop 清空历史', async () => {
+    const { clock, collector } = setup()
+    await collector.start('h1')
+    await clock.advance(MONITOR_TIER_INTERVALS.fast)
+    const all = collector.getHistory('h1')
+    expect(all).toHaveLength(2)
+    expect(all[0]!.t).toBeLessThan(all[1]!.t)
+    expect(all[0]).toMatchObject({
+      cpu: 5,
+      memPercent: 40,
+      diskPercent: 50,
+      rxSpeed: 1,
+      txSpeed: 2,
+    })
+    const limited = collector.getHistory('h1', 1)
+    expect(limited).toHaveLength(1)
+    expect(limited[0]!.t).toBe(all[1]!.t)
+    collector.stop('h1')
+    expect(collector.getHistory('h1')).toEqual([])
+  })
+
+  it('历史缓冲容量受 historyCapacity 控制（只保留最近 N 条）', async () => {
+    const { clock, collector } = setup({ historyCapacity: 2 })
+    await collector.start('h-cap')
+    await clock.advance(MONITOR_TIER_INTERVALS.fast)
+    await clock.advance(MONITOR_TIER_INTERVALS.fast)
+    const hist = collector.getHistory('h-cap')
+    expect(hist).toHaveLength(2)
+  })
+
+  it('forget 清理会话状态与历史', async () => {
+    const { collector } = setup()
+    await collector.start('h2')
+    expect(collector.getHistory('h2').length).toBeGreaterThan(0)
+    collector.forget('h2')
+    expect(collector.getHistory('h2')).toEqual([])
+    expect(collector.getStatus('h2')).toBe('idle')
+  })
+
+  it('告警关闭时不调用 notify（即使数值远超阈值）', async () => {
+    const calls: { title: string; body: string }[] = []
+    const { transport, collector } = setup({
+      getAlertSettings: () => ({
+        enabled: false,
+        cpuPercent: 10,
+        memoryPercent: 10,
+        diskPercent: 10,
+        cooldownSeconds: 300,
+      }),
+      notify: (title, body) => calls.push({ title, body }),
+    })
+    transport.stdout = HIGH_STDOUT
+    await collector.start('a1')
+    expect(calls).toEqual([])
+  })
+
+  it('多个指标同时超限合并成一条通知，正文带会话标签', async () => {
+    const calls: { title: string; body: string }[] = []
+    const { transport, collector } = setup({
+      getAlertSettings: () => ({
+        enabled: true,
+        cpuPercent: 90,
+        memoryPercent: 90,
+        diskPercent: 80,
+        cooldownSeconds: 300,
+      }),
+      notify: (title, body) => calls.push({ title, body }),
+      getSessionLabel: () => 'prod-api',
+    })
+    transport.stdout = HIGH_STDOUT
+    await collector.start('a2')
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.title).toBe('terminal-1000 监控告警')
+    expect(calls[0]!.body).toContain('会话 prod-api：')
+    expect(calls[0]!.body).toContain('CPU 使用率 95%')
+    expect(calls[0]!.body).toContain('内存使用率 92%')
+    expect(calls[0]!.body).toContain('磁盘使用率 85%')
+    expect(calls[0]!.body.split('；')).toHaveLength(3)
+  })
+
+  it('冷却期内不重复通知，冷却结束后再次通知', async () => {
+    const calls: { title: string; body: string }[] = []
+    const { clock, transport, collector } = setup({
+      getAlertSettings: () => ({
+        enabled: true,
+        cpuPercent: 50,
+        memoryPercent: 100,
+        diskPercent: 100,
+        cooldownSeconds: 10,
+      }),
+      notify: (title, body) => calls.push({ title, body }),
+    })
+    transport.stdout = HIGH_STDOUT
+    await collector.start('a3')
+    expect(calls).toHaveLength(1)
+    await clock.advance(MONITOR_TIER_INTERVALS.fast) // +3s：仍在 10s 冷却内
+    expect(calls).toHaveLength(1)
+    await clock.advance(9_000) // 到 +12s：冷却已过
+    expect(calls.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('notify 抛错不会打断采集循环', async () => {
+    const { transport, collector } = setup({
+      getAlertSettings: () => ({
+        enabled: true,
+        cpuPercent: 10,
+        memoryPercent: 10,
+        diskPercent: 10,
+        cooldownSeconds: 300,
+      }),
+      notify: () => {
+        throw new Error('notification backend exploded')
+      },
+    })
+    transport.stdout = HIGH_STDOUT
+    const snap = await collector.start('a4')
+    expect(snap?.cpu?.usage).toBe(95)
+    expect(collector.getStatus('a4')).toBe('running')
   })
 })

@@ -23,6 +23,7 @@
  */
 
 import { actions, closeTab, openLocalTerminal, setTabLayout, getState } from './store'
+import { invoke } from './ipc'
 
 /** 命令 id → 人话（设置界面与命令面板共用，避免两处措辞不一致） */
 export const COMMAND_LABELS: Record<string, string> = {
@@ -43,6 +44,7 @@ export const COMMAND_LABELS: Record<string, string> = {
   'app.view.services': '切换到服务',
   'app.view.logs': '切换到日志',
   'app.toggleWindow': '显示 / 隐藏主窗口',
+  'app.newWindow': '新建窗口',
 }
 
 /** 需要窗格自己处理（而不是应用级）的命令 */
@@ -100,6 +102,10 @@ export function runCommand(command: string): boolean {
   }
 
   switch (command) {
+    case 'app.newWindow':
+      void invoke('app', 'newWindow', {}).catch(() => undefined)
+      return true
+
     case 'terminal.newTab':
       void openLocalTerminal()
       return true

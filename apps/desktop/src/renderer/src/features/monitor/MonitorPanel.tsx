@@ -4,29 +4,39 @@
 /**
  * 监控面板。
  *
- * 数据来源只有一条：`MONITOR_SNAPSHOT` 事件（由主进程采集后批量推送）。
- * 面板自身不发起轮询，也不做任何采集——「关掉某个卡片就不产生对应采集命令」
- * 这条性能要求在 store 的 startMonitor 里通过 cards 参数表达。
+ * 快照数据来自 `MONITOR_SNAPSHOT` 事件（主进程采集后批量推送）；历史曲线由
+ * `monitor.getHistory` 读取主进程的环形缓冲（收到新快照时 / 每 5s 刷新一次）；
+ * 告警阈值经 settings 的 `monitor` 分组读写。面板自身不发起采集——「关掉某个
+ * 卡片就不产生对应采集命令」这条性能要求在 store 的 startMonitor 里通过 cards 参数表达。
  *
  * 走势图用自研 SVG 实现，不引图表库：这里只需要「一条折线 + 面积填充」，
  * 引一个重图表库会直接吃掉渲染层的首屏预算。
  */
 
-import { memo, useMemo } from 'react'
-import type {
-  CpuMetrics,
-  DiskMetrics,
-  GpuMetrics,
-  MemoryMetrics,
-  MonitorCardKind,
-  MonitorSnapshot,
-  NetworkMetrics,
-  ProcessMetrics,
-  SystemMetrics,
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  DEFAULT_MONITOR_ALERT_SETTINGS,
+  normalizeMonitorAlertSettings,
+  type CpuMetrics,
+  type DiskMetrics,
+  type GpuMetrics,
+  type MemoryMetrics,
+  type MonitorAlertSettings,
+  type MonitorCardKind,
+  type MonitorHistoryResponse,
+  type MonitorHistorySample,
+  type MonitorSnapshot,
+  type NetworkMetrics,
+  type ProcessMetrics,
+  type SystemMetrics,
 } from '@t1000/shared'
 import { Icon, type IconName } from '../../components/Icon'
 import { Button, IconButton } from '../../components/Button'
 import { Badge, EmptyState } from '../../components/Feedback'
+import { Modal } from '../../components/Modal'
+import { Switch } from '../../components/Switch'
+import { Field, TextInput } from '../../components/Form'
+import { toast } from '../../components/Toast'
 import { VirtualList } from '../../components/VirtualList'
 import {
   formatBytes,
@@ -37,6 +47,7 @@ import {
   formatTemperature,
   formatUptime,
 } from '../../lib/format'
+import { invoke } from '../../lib/ipc'
 import {
   actions,
   installAgent,
@@ -376,6 +387,397 @@ function GpuCard({ data }: { data: GpuMetrics[] }): React.JSX.Element {
   )
 }
 
+/* ── 历史走势与告警设置 ─────────────────────────── */
+
+/** 一次拉取的历史样本上限（与主进程环形缓冲默认容量一致） */
+const HISTORY_FETCH_LIMIT = 360
+/** 除快照事件外，每 5s 兜底刷新一次历史 */
+const HISTORY_POLL_MS = 5_000
+
+function historyFingerprint(samples: readonly MonitorHistorySample[]): string {
+  if (samples.length === 0) return '0'
+  const last = samples[samples.length - 1]!
+  return [
+    samples.length,
+    last.t,
+    last.cpu,
+    last.memPercent,
+    last.diskPercent,
+    last.rxSpeed,
+    last.txSpeed,
+  ].join(':')
+}
+
+/** 小型走势折线：只画 polyline + 最新点圆点，不引图表库。 */
+const TrendSparkline = memo(function TrendSparkline({
+  values,
+  max,
+}: {
+  values: readonly number[]
+  max: number
+}): React.JSX.Element | null {
+  const width = 240
+  const height = 26
+  const pad = 2
+  const geometry = useMemo(() => {
+    if (values.length === 0) return null
+    const safeMax = max > 0 && Number.isFinite(max) ? max : 1
+    const yOf = (value: number): number => {
+      const v = Number.isFinite(value) ? value : 0
+      const clamped = Math.min(safeMax, Math.max(0, v))
+      return height - pad - (clamped / safeMax) * (height - pad * 2)
+    }
+    if (values.length === 1) {
+      const y = yOf(values[0]!)
+      return { points: `${(width / 2).toFixed(1)},${y.toFixed(1)}`, lastX: width / 2, lastY: y }
+    }
+    const step = width / (values.length - 1)
+    const points = values
+      .map((v, i) => `${(i * step).toFixed(1)},${yOf(v).toFixed(1)}`)
+      .join(' ')
+    const lastY = yOf(values[values.length - 1]!)
+    return { points, lastX: width, lastY }
+  }, [values, max])
+
+  if (!geometry) return null
+
+  return (
+    <svg
+      className="trend__spark"
+      viewBox={`0 0 ${width} ${height}`}
+      preserveAspectRatio="none"
+      aria-hidden
+    >
+      <polyline
+        points={geometry.points}
+        fill="none"
+        stroke="var(--t1000-accent)"
+        strokeWidth="1.4"
+        strokeLinejoin="round"
+        strokeLinecap="round"
+      />
+      <circle cx={geometry.lastX} cy={geometry.lastY} r="2" fill="var(--t1000-accent)" />
+    </svg>
+  )
+})
+
+function TrendRow({
+  label,
+  value,
+  values,
+  max,
+}: {
+  label: string
+  value: string
+  values: readonly number[]
+  max: number
+}): React.JSX.Element | null {
+  if (values.length === 0) return null
+  return (
+    <div className="trend">
+      <div className="trend__top">
+        <span className="trend__label">{label}</span>
+        <span className="trend__value">最新 {value}</span>
+      </div>
+      <TrendSparkline values={values} max={max} />
+    </div>
+  )
+}
+
+/** 后端环形缓冲里的历史曲线；没有样本时整块隐藏。 */
+const HistoryTrends = memo(function HistoryTrends({
+  samples,
+}: {
+  samples: readonly MonitorHistorySample[]
+}): React.JSX.Element | null {
+  const series = useMemo(() => {
+    if (samples.length === 0) return []
+    const cpu = samples.map((s) => s.cpu)
+    const memory = samples.map((s) => s.memPercent)
+    const disk = samples.map((s) => s.diskPercent)
+    const network = samples.map((s) => s.rxSpeed + s.txSpeed)
+    const lastOf = (arr: number[]): number => arr[arr.length - 1] ?? 0
+    const networkMax = network.reduce((m, v) => (v > m ? v : m), 0)
+    return [
+      { key: 'cpu', label: 'CPU', values: cpu, max: 100, latest: formatPercent(lastOf(cpu), 1) },
+      {
+        key: 'memory',
+        label: '内存',
+        values: memory,
+        max: 100,
+        latest: formatPercent(lastOf(memory), 1),
+      },
+      {
+        key: 'disk',
+        label: '磁盘',
+        values: disk,
+        max: 100,
+        latest: formatPercent(lastOf(disk), 1),
+      },
+      {
+        key: 'network',
+        label: '网络总速率',
+        values: network,
+        max: networkMax > 0 ? networkMax : 1,
+        latest: formatSpeed(lastOf(network)),
+      },
+    ]
+  }, [samples])
+
+  if (samples.length === 0) return null
+
+  return (
+    <section className="mcard" aria-label="历史走势">
+      <header className="mcard__head">
+        <Icon name="activity" size={14} />
+        <span className="mcard__head-title">历史走势</span>
+        <Badge tone="outline">{samples.length} 采样</Badge>
+      </header>
+      <div className="mcard__body">
+        {series.map((s) => (
+          <TrendRow key={s.key} label={s.label} value={s.latest} values={s.values} max={s.max} />
+        ))}
+      </div>
+    </section>
+  )
+})
+
+interface AlertDraft {
+  enabled: boolean
+  cpuPercent: string
+  memoryPercent: string
+  diskPercent: string
+  cooldownSeconds: string
+}
+
+function draftFromSettings(settings: MonitorAlertSettings): AlertDraft {
+  return {
+    enabled: settings.enabled,
+    cpuPercent: String(settings.cpuPercent),
+    memoryPercent: String(settings.memoryPercent),
+    diskPercent: String(settings.diskPercent),
+    cooldownSeconds: String(settings.cooldownSeconds),
+  }
+}
+
+type ParseDraftResult =
+  | { ok: true; value: MonitorAlertSettings }
+  | { ok: false; error: string }
+
+function parseAlertDraft(draft: AlertDraft): ParseDraftResult {
+  const parseNumber = (
+    raw: string,
+    label: string,
+    min: number,
+    max: number,
+  ): { ok: true; value: number } | { ok: false; error: string } => {
+    const trimmed = raw.trim()
+    if (trimmed === '') return { ok: false, error: `${label}不能为空` }
+    const n = Number(trimmed)
+    if (!Number.isFinite(n)) return { ok: false, error: `${label}必须是数字` }
+    if (n < min || n > max) return { ok: false, error: `${label}需在 ${min}–${max} 之间` }
+    return { ok: true, value: Math.round(n) }
+  }
+  const cpu = parseNumber(draft.cpuPercent, 'CPU 阈值', 0, 100)
+  if (!cpu.ok) return cpu
+  const memory = parseNumber(draft.memoryPercent, '内存阈值', 0, 100)
+  if (!memory.ok) return memory
+  const disk = parseNumber(draft.diskPercent, '磁盘阈值', 0, 100)
+  if (!disk.ok) return disk
+  const cooldown = parseNumber(draft.cooldownSeconds, '冷却时间', 0, 86400)
+  if (!cooldown.ok) return cooldown
+  return {
+    ok: true,
+    value: normalizeMonitorAlertSettings({
+      enabled: draft.enabled,
+      cpuPercent: cpu.value,
+      memoryPercent: memory.value,
+      diskPercent: disk.value,
+      cooldownSeconds: cooldown.value,
+    }),
+  }
+}
+
+function AlertSettingsModal({
+  open,
+  onClose,
+}: {
+  open: boolean
+  onClose: () => void
+}): React.JSX.Element | null {
+  const [draft, setDraft] = useState<AlertDraft>(() =>
+    draftFromSettings(DEFAULT_MONITOR_ALERT_SETTINGS),
+  )
+  const [loading, setLoading] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const setField = useCallback((patch: Partial<AlertDraft>) => {
+    setDraft((d) => ({ ...d, ...patch }))
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    setLoading(true)
+    setError(null)
+    setDraft(draftFromSettings(DEFAULT_MONITOR_ALERT_SETTINGS))
+    void (async () => {
+      try {
+        const res = await invoke<
+          'settings',
+          'get',
+          { path: string },
+          { path: string; value: unknown }
+        >('settings', 'get', { path: 'monitor' })
+        if (cancelled) return
+        setDraft(
+          draftFromSettings(
+            normalizeMonitorAlertSettings(
+              (res?.value ?? undefined) as Partial<MonitorAlertSettings> | undefined,
+            ),
+          ),
+        )
+      } catch (err) {
+        if (!cancelled) {
+          setError(`读取告警设置失败：${err instanceof Error ? err.message : String(err)}`)
+        }
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [open])
+
+  const save = async (): Promise<void> => {
+    const parsed = parseAlertDraft(draft)
+    if (!parsed.ok) {
+      setError(parsed.error)
+      return
+    }
+    setSaving(true)
+    setError(null)
+    try {
+      await invoke<'settings', 'set', { path: string; value: unknown }, unknown>('settings', 'set', {
+        path: 'monitor',
+        value: parsed.value,
+      })
+      toast.ok('监控告警设置已保存')
+      onClose()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(`保存失败：${message}`)
+      toast.error(`告警设置保存失败：${message}`)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      title="监控告警"
+      subtitle="指标达到或超过阈值时发送系统通知；同一会话、同一指标受冷却时间限制。"
+      size="sm"
+      onClose={onClose}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose} disabled={saving}>
+            取消
+          </Button>
+          <Button
+            variant="primary"
+            icon="check"
+            loading={saving}
+            disabled={loading}
+            onClick={() => void save()}
+          >
+            保存
+          </Button>
+        </>
+      }
+    >
+      <div className="alert-form">
+        <div className="alert-form__enable">
+          <div>
+            <div className="alert-form__label">启用告警</div>
+            <div className="metric__sub">默认关闭。开启后由主进程在每次采集成功时评估阈值。</div>
+          </div>
+          <Switch
+            checked={draft.enabled}
+            onChange={(next) => setField({ enabled: next })}
+            label="启用监控告警"
+            disabled={loading || saving}
+          />
+        </div>
+        <div className="alert-form__grid">
+          <Field label="CPU 阈值 (%)" htmlFor="monitor-alert-cpu">
+            <TextInput
+              id="monitor-alert-cpu"
+              type="number"
+              min={0}
+              max={100}
+              step={1}
+              value={draft.cpuPercent}
+              disabled={loading || saving}
+              onChange={(e) => setField({ cpuPercent: e.target.value })}
+            />
+          </Field>
+          <Field label="内存阈值 (%)" htmlFor="monitor-alert-memory">
+            <TextInput
+              id="monitor-alert-memory"
+              type="number"
+              min={0}
+              max={100}
+              step={1}
+              value={draft.memoryPercent}
+              disabled={loading || saving}
+              onChange={(e) => setField({ memoryPercent: e.target.value })}
+            />
+          </Field>
+          <Field label="磁盘阈值 (%)" htmlFor="monitor-alert-disk">
+            <TextInput
+              id="monitor-alert-disk"
+              type="number"
+              min={0}
+              max={100}
+              step={1}
+              value={draft.diskPercent}
+              disabled={loading || saving}
+              onChange={(e) => setField({ diskPercent: e.target.value })}
+            />
+          </Field>
+        </div>
+        <Field
+          label="冷却时间 (秒)"
+          htmlFor="monitor-alert-cooldown"
+          hint="同一会话、同一指标两次通知的最小间隔；0 表示不冷却，最大 86400。"
+        >
+          <TextInput
+            id="monitor-alert-cooldown"
+            type="number"
+            min={0}
+            max={86400}
+            step={1}
+            value={draft.cooldownSeconds}
+            disabled={loading || saving}
+            onChange={(e) => setField({ cooldownSeconds: e.target.value })}
+          />
+        </Field>
+        {error ? (
+          <div className="alert-form__error" role="alert">
+            {error}
+          </div>
+        ) : null}
+        {loading ? <div className="metric__sub">正在读取当前设置…</div> : null}
+      </div>
+    </Modal>
+  )
+}
+
+
 /* ── 面板 ──────────────────────────────────────── */
 
 /** CPU 走势历史保留最近 N 个采样点。 */
@@ -415,6 +817,61 @@ export function MonitorPanel({ sessionId, title, onClose }: MonitorPanelProps): 
   const enabled = cards.filter((c) => c.enabled).sort((a, b) => a.order - b.order)
   const useAgent = snapshot?.source === 'agent'
 
+  const [history, setHistory] = useState<MonitorHistorySample[]>([])
+  const [alertsOpen, setAlertsOpen] = useState(false)
+  const historySeqRef = useRef(0)
+  const historyFpRef = useRef('')
+  const fetchHistoryRef = useRef<() => void>(() => {})
+
+  useEffect(() => {
+    // 切换会话：立即清空旧曲线，避免把上一台服务器的历史画到新面板上
+    setHistory([])
+    historyFpRef.current = ''
+    const seq = ++historySeqRef.current
+    if (!sessionId) {
+      fetchHistoryRef.current = () => {}
+      return
+    }
+    let disposed = false
+    const load = async (): Promise<void> => {
+      try {
+        const res = await invoke<
+          'monitor',
+          'getHistory',
+          { sessionId: string; limit: number },
+          MonitorHistoryResponse
+        >('monitor', 'getHistory', { sessionId, limit: HISTORY_FETCH_LIMIT })
+        if (disposed || seq !== historySeqRef.current) return
+        const samples = Array.isArray(res?.samples) ? res.samples : []
+        const fp = historyFingerprint(samples)
+        if (fp === historyFpRef.current) return
+        historyFpRef.current = fp
+        setHistory(samples)
+      } catch {
+        // 历史曲线是附加能力：拉取失败静默降级，不影响快照卡片
+      }
+    }
+    fetchHistoryRef.current = () => {
+      void load()
+    }
+    void load()
+    const timer = window.setInterval(() => {
+      void load()
+    }, HISTORY_POLL_MS)
+    return () => {
+      disposed = true
+      window.clearInterval(timer)
+      fetchHistoryRef.current = () => {}
+    }
+  }, [sessionId])
+
+  // 快照事件到达（store 里的 snapshot 换新）时立即补拉一次历史
+  const snapshotAt = snapshot?.at
+  useEffect(() => {
+    if (!sessionId || !snapshotAt) return
+    fetchHistoryRef.current()
+  }, [sessionId, snapshotAt])
+
   return (
     <aside className="monitor" aria-label="服务器监控">
       <header className="monitor__head">
@@ -448,6 +905,11 @@ export function MonitorPanel({ sessionId, title, onClose }: MonitorPanelProps): 
         {sessionId ? (
           <IconButton icon="refresh" label="立即刷新" onClick={() => void refreshMonitor(sessionId)} />
         ) : null}
+        <IconButton
+          icon="settings"
+          label="监控告警设置"
+          onClick={() => setAlertsOpen(true)}
+        />
         <IconButton icon="close" label="关闭监控面板" onClick={onClose} />
       </header>
 
@@ -528,6 +990,8 @@ export function MonitorPanel({ sessionId, title, onClose }: MonitorPanelProps): 
               }
             })}
 
+            <HistoryTrends samples={history} />
+
             {snapshot.warnings && snapshot.warnings.length > 0 ? (
               <div className="mcard monitor__issues">
                 <header className="mcard__head">
@@ -601,6 +1065,7 @@ export function MonitorPanel({ sessionId, title, onClose }: MonitorPanelProps): 
           </>
         )}
       </div>
+      <AlertSettingsModal open={alertsOpen} onClose={() => setAlertsOpen(false)} />
     </aside>
   )
 }

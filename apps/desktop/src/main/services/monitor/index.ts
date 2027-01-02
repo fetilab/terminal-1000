@@ -18,9 +18,16 @@ import { exec as childExec } from 'node:child_process'
 import { join } from 'node:path'
 import { userInfo } from 'node:os'
 import type { SFTPWrapper } from 'ssh2'
-import { Events, type AgentProbeInfo } from '@t1000/shared'
+import {
+  DEFAULT_MONITOR_ALERT_SETTINGS,
+  Events,
+  normalizeMonitorAlertSettings,
+  type AgentProbeInfo,
+  type MonitorHistoryResponse,
+} from '@t1000/shared'
 import { AppError } from '../../errors'
 import type { IpcContext, IpcHandler } from '../../ipc/router'
+import { getSettings } from '../settings'
 import {
   getWritable,
   getSession,
@@ -31,7 +38,7 @@ import {
 } from '../session-registry'
 import { AgentPrefs, AgentService } from './agent'
 import { AGENT_VERSION } from './agent-source'
-import { MonitorCollector, type CollectorTransport } from './collector'
+import { MonitorCollector, systemClock, type CollectorTransport } from './collector'
 
 let collector: MonitorCollector | null = null
 let agentService: AgentService | null = null
@@ -121,6 +128,30 @@ function localUsername(): string {
   }
 }
 
+/** 会话展示名：优先连接名/终端标题，其次 SSH host（告警通知正文用） */
+function sessionDisplayLabel(sessionId: string): string | undefined {
+  const writable = getWritable(sessionId)
+  if (writable?.title && writable.title.trim()) return writable.title.trim()
+  const session = getSession(sessionId)
+  return session?.host || undefined
+}
+
+/**
+ * 弹系统通知（Electron 延迟 import）。
+ * - 纯 Node 单测环境没有 Electron：动态 import 失败静默忽略；
+ * - 系统不支持通知（部分 Linux 桌面没有通知守护）时 isSupported() 为 false。
+ */
+function showSystemNotification(title: string, body: string): void {
+  void import('electron')
+    .then(({ Notification }) => {
+      if (typeof Notification === 'undefined' || !Notification.isSupported()) return
+      new Notification({ title, body }).show()
+    })
+    .catch(() => {
+      /* 非 Electron 运行时（单测）或通知不可用：静默降级，不影响采集 */
+    })
+}
+
 /**
  * 在**本机**执行一条采集命令。
  *
@@ -173,21 +204,37 @@ function getCollector(ctx: IpcContext): MonitorCollector {
     },
   }
 
-  collector = new MonitorCollector(transport, {
-    onSnapshot: (sessionId, snapshot) => {
-      activeCtx?.emit(Events.MONITOR_SNAPSHOT, { sessionId, snapshot })
+  collector = new MonitorCollector(
+    transport,
+    {
+      onSnapshot: (sessionId, snapshot) => {
+        activeCtx?.emit(Events.MONITOR_SNAPSHOT, { sessionId, snapshot })
+      },
+      onStatus: (sessionId, status, message) => {
+        activeCtx?.emit(Events.MONITOR_STATUS, {
+          sessionId,
+          status,
+          ...(message === undefined ? {} : { message }),
+        })
+      },
+      onError: (sessionId, message) => {
+        activeCtx?.emit(Events.MONITOR_ERROR, { sessionId, message })
+      },
     },
-    onStatus: (sessionId, status, message) => {
-      activeCtx?.emit(Events.MONITOR_STATUS, {
-        sessionId,
-        status,
-        ...(message === undefined ? {} : { message }),
-      })
+    systemClock,
+    {
+      // settings 里的 monitor 是可选的（老文档可能没有）：undefined 时由 alerts 兜底默认值
+      getAlertSettings: () => {
+        try {
+          return normalizeMonitorAlertSettings(getSettings().monitor)
+        } catch {
+          return { ...DEFAULT_MONITOR_ALERT_SETTINGS }
+        }
+      },
+      notify: showSystemNotification,
+      getSessionLabel: sessionDisplayLabel,
     },
-    onError: (sessionId, message) => {
-      activeCtx?.emit(Events.MONITOR_ERROR, { sessionId, message })
-    },
-  })
+  )
 
   // 会话断开 → 清掉采集状态与代理隧道（否则 Map 里会留下永远不用的通道）
   if (!closedSubscribed) {
@@ -235,6 +282,12 @@ const snapshotSchema = z.object({
 })
 
 const cardsQuerySchema = z.object({ sessionId: z.string().min(1).optional() })
+
+const historyQuerySchema = z.object({
+  sessionId: z.string().min(1),
+  /** 只取最近 limit 条（不传 = 缓冲里全部，最多 360 条） */
+  limit: z.number().int().min(1).max(1000).optional(),
+})
 
 const setCardsSchema = z.object({
   sessionId: z.string().min(1).optional(),
@@ -293,6 +346,16 @@ export const monitorHandlers: Record<string, IpcHandler> = {
   setCards: (payload, ctx) => {
     const { sessionId, cards } = setCardsSchema.parse(payload)
     return getCollector(ctx).setCards(cards, sessionId)
+  },
+
+  /**
+   * 最近一段时间的指标历史（旧 → 新），供渲染层画曲线。
+   * 未启动/未知会话返回空数组（面板打开早于 start 完成时不应报错）。
+   */
+  getHistory: (payload) => {
+    const { sessionId, limit } = historyQuerySchema.parse(payload ?? {})
+    if (!collector) return { samples: [] } satisfies MonitorHistoryResponse
+    return { samples: collector.getHistory(sessionId, limit) } satisfies MonitorHistoryResponse
   },
 
   /** 手动刷新：清失败计数，已暂停则恢复调度 */

@@ -139,7 +139,11 @@ export default function TerminalWorkspace({ suspended = false }: { suspended?: b
   const quickcmdOpen = useStoreShallow((s) => ({ v: s.quickcmdOpen })).v
   const toolbarVisible = useStoreShallow((s) => ({ v: s.toolbarVisible })).v
   const isTerminalLike =
-    active?.kind === 'ssh' || active?.kind === 'local' || active?.kind === 'telnet' || active === undefined
+    active?.kind === 'ssh' ||
+    active?.kind === 'local' ||
+    active?.kind === 'telnet' ||
+    active?.kind === 'serial' ||
+    active === undefined
   /** 有文件系统的会话才有文件栏：telnet 只是字符流，vnc/rdp/tunnel 是各自视图 */
   const hasFiles = active?.kind === 'ssh' || active?.kind === 'local' || active === undefined
   const activeGroup = broadcastGroupOf(active?.sessionId)

@@ -11,12 +11,13 @@
 import { join } from 'node:path'
 import { z } from 'zod'
 import { Events, type SshConnection } from '@t1000/shared'
-import { AppError } from '../../errors'
+import { AppError, parseInput } from '../../errors'
 import type { IpcContext, IpcHandler } from '../../ipc/router'
 import { getCwd as getSessionCwd } from '../session-cwd'
 import { createLogger } from '../../logger'
 import { withFreshSecrets } from '../store/fresh-secrets'
 import { getStoreServiceIfExists, isLockedMask } from '../store'
+import { forgetKnownHost, generateKeyPair, listKnownHosts } from './keys'
 import { SshManager } from './manager'
 
 const log = createLogger('ssh-ipc')
@@ -193,6 +194,17 @@ const setEncodingSchema = z.object({
   encoding: z.string().min(1),
 })
 
+const generateKeyPairSchema = z.object({
+  type: z.enum(['ed25519', 'rsa']).optional(),
+  bits: z.number().int().min(1024).max(8192).optional(),
+  comment: z.string().max(1000).optional(),
+})
+
+const forgetKnownHostSchema = z.object({
+  host: z.string().min(1, '主机不能为空').max(512),
+  port: z.number().int().min(1).max(65535).optional(),
+})
+
 export const sshHandlers: Record<string, IpcHandler> = {
   /**
    * 读取交互式 shell 的当前目录（来自主进程解析的 OSC 7，见 services/session-cwd）。
@@ -273,5 +285,20 @@ export const sshHandlers: Record<string, IpcHandler> = {
     const { sessionId, encoding } = setEncodingSchema.parse(payload)
     if (encoding.trim().length === 0) throw AppError.badRequest('编码不能为空')
     return { sessionId, encoding, applied: true }
+  },
+
+  /** 生成一对 SSH 密钥（只返回文本，不落盘；UI 可让用户保存为凭证） */
+  generateKeyPair: (payload) => {
+    const input = parseInput(generateKeyPairSchema, payload ?? {})
+    return generateKeyPair(input)
+  },
+
+  /** 列出已记住的主机指纹（host 键拆成 host + port 返回） */
+  listKnownHosts: (_payload, ctx) => listKnownHosts(getManager(ctx)),
+
+  /** 忘记某个已记住的主机指纹 */
+  forgetKnownHost: (payload, ctx) => {
+    const input = parseInput(forgetKnownHostSchema, payload)
+    return forgetKnownHost(getManager(ctx), input)
   },
 }

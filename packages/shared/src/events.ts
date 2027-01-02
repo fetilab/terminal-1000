@@ -70,6 +70,11 @@ export const Events = {
   TELNET_CLOSED: 'TELNET_CLOSED',
   TELNET_NEGOTIATION: 'TELNET_NEGOTIATION',
 
+  // 串口
+  SERIAL_DATA: 'SERIAL_DATA',
+  SERIAL_STATE: 'SERIAL_STATE',
+  SERIAL_CLOSED: 'SERIAL_CLOSED',
+
   // 并发广播
   BROADCAST_STATE: 'BROADCAST_STATE',
   /** 某个成员写入失败（广播的"部分失败"必须让用户看得见） */
@@ -87,6 +92,8 @@ export const Events = {
   VNC_CLIPBOARD: 'VNC_CLIPBOARD',
   VNC_BELL: 'VNC_BELL',
   VNC_ERROR: 'VNC_ERROR',
+  /** 远端光标形状/位置（Cursor / CursorPos 伪编码） */
+  VNC_CURSOR: 'VNC_CURSOR',
 
   // RDP（外部 FreeRDP 进程方案）
   RDP_STATE: 'RDP_STATE',
@@ -221,6 +228,10 @@ export interface EventPayloads {
   [Events.TELNET_DATA]: { sessionId: string; data: string }
   [Events.TELNET_STATE]: { sessionId: string; state: ConnectionState; message?: string }
   [Events.TELNET_CLOSED]: { sessionId: string; reason?: string }
+
+  [Events.SERIAL_DATA]: { sessionId: string; data: string }
+  [Events.SERIAL_STATE]: { sessionId: string; state: ConnectionState; message?: string }
+  [Events.SERIAL_CLOSED]: { sessionId: string; reason?: string }
   /**
    * 选项协商摘要（诊断用）。
    * Telnet 的"连上却键盘无反应"绝大多数是协商没谈拢；
@@ -305,6 +316,24 @@ export interface EventPayloads {
   [Events.VNC_CLIPBOARD]: { sessionId: string; text: string }
   [Events.VNC_BELL]: { sessionId: string }
   [Events.VNC_ERROR]: { sessionId: string; message: string }
+  /**
+   * 远端光标形状/位置。
+   * - shape 有值：渲染层据此画本地光标（rgba 为 little-endian RGBA，宽×高）
+   * - shape 为 null：服务端要求使用默认光标（隐藏远端画的光标）
+   * - x/y：该光标在帧缓冲坐标中的热点位置
+   */
+  [Events.VNC_CURSOR]: {
+    sessionId: string
+    shape?: {
+      width: number
+      height: number
+      hotspotX: number
+      hotspotY: number
+      rgba: Uint8Array
+    } | null
+    x?: number
+    y?: number
+  }
 
   [Events.RDP_STATE]: { sessionId: string; state: ConnectionState; message?: string }
   /** 链路已激活：给出远端真实桌面尺寸与色深（可能与我们请求的不同） */
@@ -382,7 +411,7 @@ export interface EventPayloads {
 /** 广播组成员（给 UI 的视图） */
 export interface BroadcastMemberView {
   sessionId: string
-  kind: 'ssh' | 'pty' | 'telnet'
+  kind: 'ssh' | 'pty' | 'telnet' | 'serial'
   title: string
   /** 当前是否可写；false 时 UI 应标灰并说明原因 */
   writable: boolean

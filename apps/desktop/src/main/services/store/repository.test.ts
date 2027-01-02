@@ -310,6 +310,17 @@ describe('Repository（已解锁）', () => {
     expect(updated.updatedAt).toBe(LATER)
   })
 
+  it('deleteCredential 删除凭证并返回是否真的删除', () => {
+    repo.saveCredential({ id: 'c1', name: 'n1', createdAt: NOW, updatedAt: NOW }, NOW)
+    repo.saveCredential({ id: 'c2', name: 'n2', createdAt: NOW, updatedAt: NOW }, NOW)
+
+    expect(repo.deleteCredential('c1')).toBe(true)
+    expect(repo.deleteCredential('c1')).toBe(false)
+    expect(repo.deleteCredential('never-existed')).toBe(false)
+    expect(repo.getCredential('c1')).toBeUndefined()
+    expect(repo.listCredentials().map((c) => c.id)).toEqual(['c2'])
+  })
+
   // --------------------------------------------------------------- 搜索
 
   it('搜索命中名称 / 主机 / 用户名 / 备注', () => {

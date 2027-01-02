@@ -9,13 +9,14 @@
  * 但验证的是真实握手/认证/通道，而不是 mock。
  */
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { Server, type Connection, type ServerConfig } from 'ssh2'
 import { generateKeyPairSync } from 'node:crypto'
 import type { SshConnection } from '@t1000/shared'
 import {
   SshSession,
   assertSshSecretsUsable,
+  buildSshAuthConfig,
   fingerprintOf,
   type HostKeyAskInfo,
   type SshSessionEvents,
@@ -41,6 +42,8 @@ function startServer(
     onShell?: (stream: NodeJS.WritableStream) => void
     /** exec：命令 → 输出 */
     onExec?: (command: string) => { stdout: string; stderr?: string; code?: number }
+    /** 客户端请求 agent 转发（auth-agent-req@openssh.com）时回调 */
+    onAuthAgent?: () => void
   } = {},
 ): Promise<{ port: number; close: () => Promise<void>; connections: Connection[] }> {
   const connections: Connection[] = []
@@ -85,6 +88,11 @@ function startServer(
           })
 
           session.on('window-change', (accept) => {
+            accept?.()
+          })
+
+          session.on('auth-agent', (accept) => {
+            options.onAuthAgent?.()
             accept?.()
           })
 
@@ -187,9 +195,13 @@ const HOST_KEY = makeHostKey()
 
 describe('SshSession 端到端（真实 ssh2 服务端）', () => {
   let server: Awaited<ReturnType<typeof startServer>>
+  let agentRequests = 0
 
   beforeAll(async () => {
     server = await startServer(HOST_KEY, {
+      onAuthAgent: () => {
+        agentRequests += 1
+      },
       onShell: (stream) => {
         stream.write('welcome\n')
       },
@@ -387,6 +399,76 @@ describe('SshSession 端到端（真实 ssh2 服务端）', () => {
 
     await expect(session.connect()).rejects.toThrow()
     expect(states[states.length - 1]).toBe('failed')
+  }, 20_000)
+
+  it('ForwardAgent：有 SSH_AUTH_SOCK 时 shell 通道会请求 agent 转发', async () => {
+    const saved = process.env['SSH_AUTH_SOCK']
+    process.env['SSH_AUTH_SOCK'] = '/tmp/t1000-not-a-real-agent.sock'
+    agentRequests = 0
+    try {
+      const { events } = makeEvents()
+      const session = new SshSession(makeConnection(server.port, { forwardAgent: true }), {
+        knownHosts: new Map(),
+        events,
+      })
+      await session.connect()
+      expect(session.getState()).toBe('ready')
+      expect(agentRequests).toBeGreaterThan(0)
+      session.disconnect()
+    } finally {
+      if (saved === undefined) delete process.env['SSH_AUTH_SOCK']
+      else process.env['SSH_AUTH_SOCK'] = saved
+    }
+  }, 20_000)
+
+  it('ForwardAgent：没有 SSH_AUTH_SOCK 时连接照常建立、不请求转发', async () => {
+    const saved = process.env['SSH_AUTH_SOCK']
+    delete process.env['SSH_AUTH_SOCK']
+    agentRequests = 0
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const { events } = makeEvents()
+      const session = new SshSession(makeConnection(server.port, { forwardAgent: true }), {
+        knownHosts: new Map(),
+        events,
+      })
+      await session.connect()
+      expect(session.getState()).toBe('ready')
+      expect(agentRequests).toBe(0)
+      expect(warn).toHaveBeenCalled()
+      session.disconnect()
+    } finally {
+      warn.mockRestore()
+      if (saved === undefined) delete process.env['SSH_AUTH_SOCK']
+      else process.env['SSH_AUTH_SOCK'] = saved
+    }
+  }, 20_000)
+
+  it('IdentitiesOnly + 密码认证：agent socket 不可用也不影响连接', async () => {
+    const saved = process.env['SSH_AUTH_SOCK']
+    process.env['SSH_AUTH_SOCK'] = '/tmp/t1000-not-a-real-agent.sock'
+    try {
+      const { events } = makeEvents()
+      const session = new SshSession(makeConnection(server.port, { identitiesOnly: true }), {
+        knownHosts: new Map(),
+        events,
+      })
+      await session.connect()
+      expect(session.getState()).toBe('ready')
+      session.disconnect()
+    } finally {
+      if (saved === undefined) delete process.env['SSH_AUTH_SOCK']
+      else process.env['SSH_AUTH_SOCK'] = saved
+    }
+  }, 20_000)
+
+  it('IdentitiesOnly + privateKey 但没有私钥：连接前给出清晰错误', async () => {
+    const { events } = makeEvents()
+    const session = new SshSession(
+      makeConnection(server.port, { authType: 'privateKey', identitiesOnly: true, password: undefined }),
+      { knownHosts: new Map(), events },
+    )
+    await expect(session.connect()).rejects.toThrow(/IdentitiesOnly/)
   }, 20_000)
 })
 

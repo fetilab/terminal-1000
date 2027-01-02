@@ -100,9 +100,11 @@ export class SshManager {
     this.saveKnownHosts()
   }
 
-  /** 移除一条主机指纹（用户主动"忘记"时） */
-  forgetHostKey(host: string, port: number): void {
-    if (this.knownHosts.delete(`${host}:${port}`)) this.saveKnownHosts()
+  /** 移除一条主机指纹（用户主动"忘记"时）；返回是否确实删除了记录 */
+  forgetHostKey(host: string, port: number): boolean {
+    const deleted = this.knownHosts.delete(`${host}:${port}`)
+    if (deleted) this.saveKnownHosts()
+    return deleted
   }
 
   listKnownHosts(): Array<{ host: string; fingerprint: string }> {

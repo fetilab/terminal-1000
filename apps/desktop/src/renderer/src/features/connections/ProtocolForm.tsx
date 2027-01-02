@@ -38,20 +38,21 @@ import {
 } from '../../lib/store'
 import './connections.css'
 
-export type ProtocolKind = 'telnet' | 'rdp' | 'vnc' | 'tunnel'
+export type ProtocolKind = 'telnet' | 'rdp' | 'vnc' | 'tunnel' | 'serial'
 
-const DEFAULT_PORTS: Record<ProtocolKind, number> = { telnet: 23, rdp: 3389, vnc: 5900, tunnel: 0 }
+const DEFAULT_PORTS: Record<ProtocolKind, number> = { telnet: 23, rdp: 3389, vnc: 5900, tunnel: 0, serial: 0 }
 
 const KIND_LABEL: Record<ProtocolKind, string> = {
   telnet: 'Telnet',
   rdp: 'RDP',
   vnc: 'VNC',
   tunnel: '隧道',
+  serial: '串口',
 }
 
 /* ── 字段声明 ─────────────────────────────────── */
 
-type FieldKind = 'text' | 'password' | 'number' | 'switch' | 'select' | 'textarea' | 'resolution'
+type FieldKind = 'text' | 'password' | 'number' | 'switch' | 'select' | 'textarea' | 'resolution' | 'serialPath'
 
 interface FieldSpec {
   path: string
@@ -317,6 +318,112 @@ const SPECS: Record<ProtocolKind, SectionSpec[]> = {
     },
   ],
 
+  serial: [
+    {
+      title: '基本信息',
+      fields: [
+        { path: 'name', label: '名称', kind: 'text', required: true, placeholder: '例如：STM32 控制台' },
+        GROUPS_FIELD,
+        {
+          path: 'path',
+          label: '串口设备',
+          kind: 'serialPath',
+          required: true,
+          wide: true,
+          hint: 'Linux 常见 /dev/ttyUSB0、/dev/ttyACM0；可点「刷新端口」重新枚举（需将用户加入 dialout 组）',
+        },
+        { path: 'note', label: '备注', kind: 'textarea', wide: true },
+      ],
+    },
+    {
+      title: '串口参数',
+      fields: [
+        {
+          path: 'baudRate',
+          label: '波特率',
+          kind: 'select',
+          options: [
+            { value: '9600', label: '9600' },
+            { value: '19200', label: '19200' },
+            { value: '38400', label: '38400' },
+            { value: '57600', label: '57600' },
+            { value: '115200', label: '115200（常用）' },
+            { value: '230400', label: '230400' },
+            { value: '460800', label: '460800' },
+            { value: '921600', label: '921600' },
+            { value: '1500000', label: '1500000' },
+            { value: 'custom', label: '自定义…' },
+          ],
+        },
+        {
+          path: 'baudCustom',
+          label: '自定义波特率',
+          kind: 'number',
+          min: 50,
+          max: 4000000,
+          when: (d) => d.baudRate === 'custom',
+        },
+        {
+          path: 'dataBits',
+          label: '数据位',
+          kind: 'select',
+          options: [
+            { value: '5', label: '5' },
+            { value: '6', label: '6' },
+            { value: '7', label: '7' },
+            { value: '8', label: '8（默认）' },
+          ],
+        },
+        {
+          path: 'parity',
+          label: '校验位',
+          kind: 'select',
+          options: [
+            { value: 'none', label: '无（默认）' },
+            { value: 'odd', label: '奇校验' },
+            { value: 'even', label: '偶校验' },
+          ],
+        },
+        {
+          path: 'stopBits',
+          label: '停止位',
+          kind: 'select',
+          options: [
+            { value: '1', label: '1（默认）' },
+            { value: '2', label: '2' },
+          ],
+        },
+        {
+          path: 'flowControl',
+          label: '流控',
+          kind: 'select',
+          options: [
+            { value: 'none', label: '无（默认）' },
+            { value: 'rtscts', label: '硬件 RTS/CTS' },
+            { value: 'xonxoff', label: '软件 XON/XOFF' },
+          ],
+        },
+        {
+          path: 'encoding',
+          label: '终端编码',
+          kind: 'select',
+          options: [
+            { value: 'utf-8', label: 'UTF-8' },
+            { value: 'gbk', label: 'GBK' },
+            { value: 'gb18030', label: 'GB18030' },
+            { value: 'big5', label: 'Big5' },
+            { value: 'latin1', label: 'Latin-1' },
+          ],
+        },
+        {
+          path: 'localEcho',
+          label: '本地回显（设备不回显输入时使用）',
+          kind: 'switch',
+        },
+      ],
+    },
+  ],
+
   tunnel: [
     {
       title: '基本信息',
@@ -441,12 +548,37 @@ function draftFrom(kind: ProtocolKind, existing: UiConnection | undefined): Draf
       assignPath(d, 'remotePort', '')
       assignPath(d, 'autoReconnect', true)
     }
+    if (kind === 'serial') {
+      assignPath(d, 'path', '')
+      assignPath(d, 'baudRate', '115200')
+      assignPath(d, 'dataBits', '8')
+      assignPath(d, 'parity', 'none')
+      assignPath(d, 'stopBits', '1')
+      assignPath(d, 'flowControl', 'none')
+      assignPath(d, 'encoding', 'utf-8')
+      assignPath(d, 'localEcho', false)
+    }
     return d
   }
 
   const conn = existing as unknown as Record<string, unknown>
   d.name = conn.name
   d.groupId = conn.groupId ?? ''
+  if (kind === 'serial') {
+    d.path = conn.path ?? ''
+    const baud = Number(conn.baudRate ?? 115200)
+    const known = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1500000]
+    d.baudRate = known.includes(baud) ? String(baud) : 'custom'
+    d.baudCustom = known.includes(baud) ? '' : String(baud)
+    d.dataBits = String(conn.dataBits ?? 8)
+    d.parity = conn.parity ?? 'none'
+    d.stopBits = String(conn.stopBits ?? 1)
+    d.flowControl = conn.flowControl ?? 'none'
+    d.encoding = conn.encoding ?? 'utf-8'
+    d.localEcho = conn.localEcho === true
+    d.note = conn.note ?? ''
+    return d
+  }
   d.host = conn.host
   d.port = conn.port
   d.note = conn.note ?? ''
@@ -600,9 +732,16 @@ export default function ProtocolForm({ kind, existingId }: ProtocolFormProps): R
     if (!String(draft.name ?? '').trim()) next.name = '名称不能为空'
 
     if (kind !== 'tunnel') {
+      if (kind !== 'serial') {
       if (!String(draft.host ?? '').trim()) next.host = '主机地址不能为空'
       const port = num(draft.port)
       if (port === undefined || port < 1 || port > 65535) next.port = '端口需在 1–65535 之间'
+      }
+    }
+    if (kind === 'serial') {
+      if (!String(draft.path ?? '').trim()) next.path = '串口设备路径不能为空'
+      const baud = draft.baudRate === 'custom' ? num(draft.baudCustom) : num(draft.baudRate)
+      if (baud === undefined || baud < 50 || baud > 4000000) next.baudRate = '波特率需在 50–4000000 之间'
     }
 
     if (kind === 'rdp' && !String(draft.username ?? '').trim()) next.username = 'RDP 需要用户名'
@@ -721,6 +860,21 @@ export default function ProtocolForm({ kind, existingId }: ProtocolFormProps): R
       }) as unknown as Connection
     }
 
+    if (kind === 'serial') {
+      return omitUndefined({
+        ...base,
+        kind: 'serial' as const,
+        path: String(draft.path ?? '').trim(),
+        baudRate: draft.baudRate === 'custom' ? (num(draft.baudCustom) ?? 115200) : (num(draft.baudRate) ?? 115200),
+        dataBits: (num(draft.dataBits) ?? 8) as 5 | 6 | 7 | 8,
+        stopBits: (num(draft.stopBits) ?? 1) as 1 | 2,
+        parity: (draft.parity as 'none' | 'odd' | 'even') ?? 'none',
+        flowControl: (draft.flowControl as 'none' | 'rtscts' | 'xonxoff') ?? 'none',
+        encoding: String(draft.encoding ?? 'utf-8'),
+        localEcho: draft.localEcho === true,
+      }) as unknown as Connection
+    }
+
     // 隧道不再镜像 host/port：store 的 connectionInputSchema 已按 kind 分化
     // （tunnel 校验 serverId + local*/remote*，其余协议才要求 host/port）
     return omitUndefined({
@@ -749,6 +903,19 @@ export default function ProtocolForm({ kind, existingId }: ProtocolFormProps): R
 
   const sections = SPECS[kind]
   const resolutionPresets = useMemo(() => buildResolutionPresets(), [])
+  const [serialPorts, setSerialPorts] = useState<Array<{ path: string; label?: string }>>([])
+  const refreshSerialPorts = useCallback(() => {
+    void invoke<'serial', 'listPorts', Record<string, never>, { ports: Array<{ path: string; label?: string }> }>(
+      'serial',
+      'listPorts',
+      {},
+    )
+      .then((res) => setSerialPorts(Array.isArray(res?.ports) ? res.ports : []))
+      .catch(() => setSerialPorts([]))
+  }, [])
+  useEffect(() => {
+    if (kind === 'serial') refreshSerialPorts()
+  }, [kind, refreshSerialPorts])
 
   return (
     <div>
@@ -857,6 +1024,35 @@ export default function ProtocolForm({ kind, existingId }: ProtocolFormProps): R
                             />
                           </>
                         ) : null}
+                      </div>
+                    </Field>
+                  )
+                }
+                if (f.kind === 'serialPath') {
+                  const currentPath = String(value ?? '')
+                  const inList = serialPorts.some((p) => p.path === currentPath)
+                  return (
+                    <Field key={f.path} label={f.label} hint={f.hint} error={err} className={f.wide ? 't-grid__span2' : undefined}>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <Select
+                          value={inList ? currentPath : ''}
+                          options={[
+                            { value: '', label: serialPorts.length ? '（选择检测到的端口）' : '（未检测到串口设备，可手动输入）' },
+                            ...serialPorts.map((p) => ({ value: p.path, label: p.label ? `${p.path} (${p.label})` : p.path })),
+                          ]}
+                          onChange={(e) => { if (e.target.value) set(f.path, e.target.value) }}
+                          invalid={Boolean(err)}
+                        />
+                        <TextInput
+                          value={currentPath}
+                          placeholder="/dev/ttyUSB0 或 COM3"
+                          mono
+                          invalid={Boolean(err)}
+                          onChange={(e) => set(f.path, e.target.value)}
+                        />
+                        <Button size="sm" variant="ghost" icon="refresh" onClick={refreshSerialPorts}>
+                          刷新端口
+                        </Button>
                       </div>
                     </Field>
                   )

@@ -230,6 +230,9 @@ function toConnection(
     conn.note = '从 OpenSSH 配置导入，未指定 User'
   }
   if (entry.jumpChain.length > 0) conn.jumpChain = entry.jumpChain
+  // 保留 config 里显式写出的布尔指令（yes/no 都映射；未写则保持 undefined）
+  if (entry.forwardAgent !== undefined) conn.forwardAgent = entry.forwardAgent
+  if (entry.identitiesOnly !== undefined) conn.identitiesOnly = entry.identitiesOnly
 
   return conn
 }

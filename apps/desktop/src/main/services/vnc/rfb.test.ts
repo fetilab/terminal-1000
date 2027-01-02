@@ -9,6 +9,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
+import { deflateSync } from 'node:zlib'
 import {
   CLIENT_CUT_TEXT,
   CLIENT_FB_UPDATE_REQUEST,
@@ -20,11 +21,14 @@ import {
   ENCODING_COPY_RECT,
   ENCODING_HEXTILE,
   ENCODING_RAW,
+  ENCODING_ZRLE,
   PREFERRED_PIXEL_FORMAT,
   PSEUDO_ENCODING_COMPRESS_LEVEL,
   PSEUDO_ENCODING_DESKTOP_SIZE,
   PSEUDO_ENCODING_EXTENDED_DESKTOP_SIZE,
   PSEUDO_ENCODING_QUALITY_LEVEL,
+  PSEUDO_ENCODING_CURSOR,
+  PSEUDO_ENCODING_CURSOR_POS,
   RFB_VERSION_3_8,
   RfbByteReader,
   RfbProtocol,
@@ -490,9 +494,9 @@ describe('ServerInit 与像素格式', () => {
     // 服务端格式 == 首选格式 → 不发 SetPixelFormat
     expect(out.readUInt8(0)).toBe(CLIENT_SET_ENCODINGS)
 
-    // 3 个真实编码 + Quality/Compress + DesktopSize/ExtendedDesktopSize/LastRect = 8 项 × 4 字节
-    expect(out.length).toBe(4 + 8 * 4 + 10)
-    const setEncodings = out.subarray(0, 4 + 8 * 4)
+    // 4 个真实编码（含 ZRLE）+ Quality/Compress + DesktopSize/ExtendedDesktopSize/LastRect + Cursor/CursorPos = 11 项 × 4 字节
+    expect(out.length).toBe(4 + 11 * 4 + 10)
+    const setEncodings = out.subarray(0, 4 + 11 * 4)
     const parsed = parseSetEncodings(setEncodings)
     expect(parsed.encodings).toContain(ENCODING_COPY_RECT)
     expect(parsed.encodings).toContain(ENCODING_RAW)
@@ -504,6 +508,7 @@ describe('ServerInit 与像素格式', () => {
     // 精确报文：type=2 + pad + count + 逐项 int32（含 -308 ExtendedDesktopSize）
     const expectedEncodings = [
       ENCODING_COPY_RECT,
+      ENCODING_ZRLE,
       ENCODING_HEXTILE,
       ENCODING_RAW,
       PSEUDO_ENCODING_QUALITY_LEVEL + 6,
@@ -511,6 +516,8 @@ describe('ServerInit 与像素格式', () => {
       PSEUDO_ENCODING_DESKTOP_SIZE,
       PSEUDO_ENCODING_EXTENDED_DESKTOP_SIZE,
       PSEUDO_ENCODING_LAST_RECT,
+      PSEUDO_ENCODING_CURSOR,
+      PSEUDO_ENCODING_CURSOR_POS,
     ]
     const expectedSetEncodings = Buffer.alloc(4 + expectedEncodings.length * 4)
     expectedSetEncodings.writeUInt8(CLIENT_SET_ENCODINGS, 0)
@@ -1073,5 +1080,217 @@ describe('分片喂入', () => {
     // 补上最后一字节 → 这次才出帧
     const rest = protocol.feed(update.subarray(update.length - 1))
     expect(rest.some((e) => e.type === 'frame')).toBe(true)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// ZRLE 与光标伪编码
+// ---------------------------------------------------------------------------
+
+const zrleCpixel = (r: number, g: number, b: number): Buffer => Buffer.from([r, g, b])
+
+/** 构造 ZRLE 的 zlib 流分片（stored blocks；first=true 时带 zlib 头） */
+function storedZrleChunk(payload: Buffer, first: boolean): Buffer {
+  const parts: Buffer[] = []
+  if (first) parts.push(Buffer.from([0x78, 0x01]))
+  let offset = 0
+  while (offset < payload.length) {
+    const len = Math.min(0xffff, payload.length - offset)
+    const head = Buffer.alloc(5)
+    head.writeUInt16LE(len, 1)
+    head.writeUInt16LE((~len) & 0xffff, 3)
+    parts.push(head, payload.subarray(offset, offset + len))
+    offset += len
+  }
+  // Z_SYNC_FLUSH 风格的结尾空 stored block（字节对齐）
+  const sync = Buffer.alloc(5)
+  sync.writeUInt16LE(0, 1)
+  sync.writeUInt16LE(0xffff, 3)
+  parts.push(sync)
+  return Buffer.concat(parts)
+}
+
+function zrleRectBytes(x: number, y: number, w: number, h: number, chunk: Buffer): Buffer {
+  const len = Buffer.alloc(4)
+  len.writeUInt32BE(chunk.length, 0)
+  return Buffer.concat([rectHeader(x, y, w, h, ENCODING_ZRLE), len, chunk])
+}
+
+type FrameEvent = Extract<RfbEvent, { type: 'frame' }>
+type CursorEvent = Extract<RfbEvent, { type: 'cursor' }>
+
+describe('ZRLE 矩形（RFC 6143 §7.7.6）', () => {
+  it('单矩形解码为 RGBA 像素，rect 保留 encoding 且不携带线缆 data', () => {
+    const { protocol } = handshake()
+    protocol.drainOutbox()
+    const tile = Buffer.concat([Buffer.from([1]), zrleCpixel(10, 20, 30)])
+    const compressed = deflateSync(tile)
+    const len = Buffer.alloc(4)
+    len.writeUInt32BE(compressed.length, 0)
+    const rect = Buffer.concat([rectHeader(0, 0, 2, 2, ENCODING_ZRLE), len, compressed])
+
+    const events = protocol.feed(fbUpdate([rect]))
+    const frame = events.find((e): e is FrameEvent => e.type === 'frame')
+    expect(frame).toBeDefined()
+    expect(frame!.rects).toHaveLength(1)
+    const r = frame!.rects[0]!
+    expect(r.encoding).toBe(ENCODING_ZRLE)
+    expect(r.data).toBeUndefined()
+    expect(r.pixels).toBeDefined()
+    expect(r.pixels!.length).toBe(2 * 2 * 4)
+    expect(Array.from(r.pixels!.subarray(0, 4))).toEqual([10, 20, 30, 255])
+    expect(protocol.currentPhase).toBe('ready')
+  })
+
+  it('同一更新里两个 ZRLE 矩形共享 zlib 流；逐字节喂入只出一次帧且不重复消费', () => {
+    const { protocol } = handshake()
+    protocol.drainOutbox()
+    const payload1 = Buffer.concat([Buffer.from([1]), zrleCpixel(255, 0, 0)])
+    const payload2 = Buffer.concat([Buffer.from([1]), zrleCpixel(0, 0, 255)])
+    const chunk1 = storedZrleChunk(payload1, true)
+    const chunk2 = storedZrleChunk(payload2, false)
+    const update = fbUpdate([
+      zrleRectBytes(0, 0, 2, 2, chunk1),
+      zrleRectBytes(4, 0, 2, 1, chunk2),
+    ])
+
+    const collected: RfbEvent[] = []
+    for (let i = 0; i < update.length; i += 1) {
+      collected.push(...protocol.feed(update.subarray(i, i + 1)))
+    }
+    const frames = collected.filter((e): e is FrameEvent => e.type === 'frame')
+    expect(frames).toHaveLength(1)
+    expect(frames[0]!.rects).toHaveLength(2)
+    expect(Array.from(frames[0]!.rects[0]!.pixels!.subarray(0, 4))).toEqual([255, 0, 0, 255])
+    expect(Array.from(frames[0]!.rects[1]!.pixels!.subarray(0, 4))).toEqual([0, 0, 255, 255])
+    expect(protocol.currentPhase).toBe('ready')
+  })
+
+  it('ZRLE 压缩数据不完整时等待后续字节', () => {
+    const { protocol } = handshake()
+    protocol.drainOutbox()
+    const tile = Buffer.concat([Buffer.from([1]), zrleCpixel(1, 2, 3)])
+    const compressed = deflateSync(tile)
+    const len = Buffer.alloc(4)
+    len.writeUInt32BE(compressed.length, 0)
+    const update = fbUpdate([
+      Buffer.concat([rectHeader(0, 0, 2, 1, ENCODING_ZRLE), len, compressed]),
+    ])
+    const partial = protocol.feed(update.subarray(0, update.length - 1))
+    expect(partial.some((e) => e.type === 'frame')).toBe(false)
+    const rest = protocol.feed(update.subarray(update.length - 1))
+    expect(rest.some((e) => e.type === 'frame')).toBe(true)
+    expect(protocol.currentPhase).toBe('ready')
+  })
+
+  it('ZRLE 数据损坏 → error 事件并关闭连接', () => {
+    const protocol = new RfbProtocol({ authType: 'none' })
+    protocol.feed(serverVersion(8))
+    protocol.feed(securityList([SECURITY_NONE]))
+    protocol.feed(securityResult(true))
+    protocol.feed(serverInit(64, 64, PREFERRED_PIXEL_FORMAT))
+    protocol.drainOutbox()
+    const len = Buffer.alloc(4)
+    len.writeUInt32BE(4, 0)
+    const rect = Buffer.concat([rectHeader(0, 0, 2, 2, ENCODING_ZRLE), len, Buffer.from([0xff, 0xff, 0xff, 0xff])])
+    const events = protocol.feed(fbUpdate([rect]))
+    expect(events.some((e) => e.type === 'error')).toBe(true)
+    expect(protocol.currentPhase).toBe('closed')
+  })
+})
+
+describe('Cursor / CursorPos 伪编码', () => {
+  const cursorWidth = 3
+  const cursorHeight = 2
+  const cursorPixels = Buffer.concat([
+    Buffer.from([255, 0, 0, 0]),
+    Buffer.from([0, 255, 0, 0]),
+    Buffer.from([0, 0, 255, 0]),
+    Buffer.from([255, 255, 255, 0]),
+    Buffer.from([255, 255, 0, 0]),
+    Buffer.from([0, 255, 255, 0]),
+  ])
+  const cursorMask = Buffer.from([0xa0, 0x60]) // 第0行 1,0,1；第1行 0,1,1（MSB-first）
+  const cursorRect = Buffer.concat([
+    rectHeader(5, 7, cursorWidth, cursorHeight, PSEUDO_ENCODING_CURSOR),
+    cursorPixels,
+    cursorMask,
+  ])
+
+  it('Cursor 伪矩形：rect.x/y 是热点，bitmask 决定 alpha，且不进入 rects', () => {
+    const { protocol } = handshake()
+    protocol.drainOutbox()
+    const events = protocol.feed(fbUpdate([cursorRect]))
+    const frame = events.find((e): e is FrameEvent => e.type === 'frame')
+    expect(frame).toBeDefined()
+    expect(frame!.rects).toEqual([])
+    const cursor = events.find((e): e is CursorEvent => e.type === 'cursor')
+    expect(cursor).toBeDefined()
+    expect(cursor!.shape).not.toBeNull()
+    const shape = cursor!.shape!
+    expect(shape.width).toBe(cursorWidth)
+    expect(shape.height).toBe(cursorHeight)
+    expect(shape.hotspotX).toBe(5)
+    expect(shape.hotspotY).toBe(7)
+    expect(shape.rgba.length).toBe(cursorWidth * cursorHeight * 4)
+    // 第0行：不透明红 / 透明绿 / 不透明蓝
+    expect(Array.from(shape.rgba.subarray(0, 4))).toEqual([255, 0, 0, 255])
+    expect(Array.from(shape.rgba.subarray(4, 8))).toEqual([0, 255, 0, 0])
+    expect(Array.from(shape.rgba.subarray(8, 12))).toEqual([0, 0, 255, 255])
+    // 第1行：透明白 / 不透明黄 / 不透明青
+    expect(Array.from(shape.rgba.subarray(12, 16))).toEqual([255, 255, 255, 0])
+    expect(Array.from(shape.rgba.subarray(16, 20))).toEqual([255, 255, 0, 255])
+    expect(Array.from(shape.rgba.subarray(20, 24))).toEqual([0, 255, 255, 255])
+  })
+
+  it('Cursor 负载逐字节喂入：只有完整后才发一次 cursor 事件', () => {
+    const { protocol } = handshake()
+    protocol.drainOutbox()
+    const update = fbUpdate([cursorRect])
+    const collected: RfbEvent[] = []
+    for (let i = 0; i < update.length; i += 1) {
+      collected.push(...protocol.feed(update.subarray(i, i + 1)))
+    }
+    const cursors = collected.filter((e) => e.type === 'cursor')
+    expect(cursors).toHaveLength(1)
+    expect(collected.filter((e) => e.type === 'frame')).toHaveLength(1)
+    expect(protocol.currentPhase).toBe('ready')
+  })
+
+  it('CursorPos 伪矩形（无负载）→ cursorPos 事件，不进 rects', () => {
+    const { protocol } = handshake()
+    protocol.drainOutbox()
+    const events = protocol.feed(fbUpdate([rectHeader(123, 456, 0, 0, PSEUDO_ENCODING_CURSOR_POS)]))
+    const pos = events.find((e) => e.type === 'cursorPos')
+    expect(pos).toEqual({ type: 'cursorPos', x: 123, y: 456 })
+    const frame = events.find((e): e is FrameEvent => e.type === 'frame')
+    expect(frame!.rects).toEqual([])
+  })
+
+  it('0x0 Cursor → shape=null（恢复默认光标）', () => {
+    const { protocol } = handshake()
+    protocol.drainOutbox()
+    const events = protocol.feed(fbUpdate([rectHeader(0, 0, 0, 0, PSEUDO_ENCODING_CURSOR)]))
+    const cursor = events.find((e): e is CursorEvent => e.type === 'cursor')
+    expect(cursor).toBeDefined()
+    expect(cursor!.shape).toBeNull()
+  })
+
+  it('光标后跟不完整 Raw 矩形：重试时不重复发 cursor 事件', () => {
+    const { protocol } = handshake()
+    protocol.drainOutbox()
+    const rawPixels = Buffer.alloc(2 * 1 * 4, 0x33)
+    const update = fbUpdate([
+      cursorRect,
+      Buffer.concat([rectHeader(0, 0, 2, 1, ENCODING_RAW), rawPixels]),
+    ])
+    const before = protocol.feed(update.subarray(0, update.length - 1))
+    expect(before.some((e) => e.type === 'cursor')).toBe(false)
+    expect(before.some((e) => e.type === 'frame')).toBe(false)
+    const after = protocol.feed(update.subarray(update.length - 1))
+    expect(after.filter((e) => e.type === 'cursor')).toHaveLength(1)
+    const frames = after.filter((e): e is FrameEvent => e.type === 'frame')
+    expect(frames).toHaveLength(1)
+    expect(frames[0]!.rects).toHaveLength(1)
   })
 })

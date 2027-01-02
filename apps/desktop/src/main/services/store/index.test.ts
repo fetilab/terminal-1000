@@ -114,6 +114,12 @@ describe('storeHandlers 端到端', () => {
     }
   })
 
+  it('凭证动作 listCredentials / saveCredential / deleteCredential 已实现', () => {
+    for (const action of ['listCredentials', 'saveCredential', 'deleteCredential']) {
+      expect(storeHandlers[action], `缺少 handler: ${action}`).toBeTypeOf('function')
+    }
+  })
+
   // -------------------------------------------------------------- 校验边界
 
   it('非法入参抛 BAD_REQUEST 并带 issues', async () => {
@@ -547,5 +553,33 @@ describe('storeHandlers 端到端', () => {
     const after = await call<SshConnection>('getConnection', { id: 'c1' }, ctx)
     expect(after.name).toBe('renamed-while-locked')
     expect(after.password).toBe('s3cret') // 密码没有被掩码覆盖
+  })
+
+  // ------------------------------------------------------------ 凭证删除
+
+  it('deleteCredential 删除已保存凭证并返回 deleted', async () => {
+    const now = new Date().toISOString()
+    await call('saveCredential', {
+      id: 'cred1',
+      name: 'deploy-key',
+      username: 'deploy',
+      privateKey: '-----BEGIN KEY-----\nabc\n-----END KEY-----',
+      createdAt: now,
+      updatedAt: now,
+    }, ctx)
+    await call('saveCredential', { id: 'cred2', name: 'password-cred', password: 'pw', createdAt: now, updatedAt: now }, ctx)
+
+    const listed = await call<Array<{ id: string; name: string }>>('listCredentials', {}, ctx)
+    expect(listed.map((c) => c.id).sort()).toEqual(['cred1', 'cred2'])
+
+    const removed = await call<{ deleted: boolean }>('deleteCredential', { id: 'cred1' }, ctx)
+    expect(removed).toEqual({ deleted: true })
+
+    const after = await call<Array<{ id: string }>>('listCredentials', {}, ctx)
+    expect(after.map((c) => c.id)).toEqual(['cred2'])
+
+    const err = await expectAppError('deleteCredential', { id: 'cred1' }, ctx, 'NOT_FOUND')
+    expect(err.message).toContain('cred1')
+    await expectAppError('deleteCredential', { id: '' }, ctx, 'BAD_REQUEST')
   })
 })

@@ -2,41 +2,69 @@
 // Copyright (C) 2026 terminal-1000 contributors
 
 /**
- * update 域：检查更新。
+ * update 域：检查更新 + 下载安装包（带 SHA256 校验）。
  *
- * ## 能力边界（写在最前面，因为它决定了实现范围）
- * spec 的更新一节标注为"**部分（依赖分发服务）**"。我们目前**没有分发服务**，
- * 所以这里**只做"检查"**：从可配置的更新源拉一份版本清单、与当前版本比较、
- * 有新版本就提示并给出下载地址。**不做自动下载/静默安装** ——
- * 那需要签名与分发通道，没有它而假装能装，比不做更糟。
+ * ## 默认更新源
+ * 未设置环境变量 T1000_UPDATE_URL 时，默认读取公开仓库 fetilab/terminal-1000 的
+ * GitHub Releases API（stable 取最新正式版，beta/dev 取最新含预发布）。
+ * 设置了 T1000_UPDATE_URL 时仍按原有自建清单格式（{channels:{...}} 或扁平 {version,...}）解析。
  *
- * 因此本模块的诚实要求：
- * - 未配置更新源 → 明确返回"未配置"，**不假装检查过了**
- * - 网络失败 → 返回失败原因，**不静默当成"已是最新"**（那会让用户以为一切正常）
+ * ## 下载（不自动执行/安装）
+ * - 按当前平台从最新 release 资产中选择安装包（Linux 优先 .AppImage，其次 .deb；
+ *   Windows 选 Setup*.exe；其他平台明确不支持）
+ * - 同时取该 release 的 SHA256SUMS 校验文件校验 sha256；校验失败/不一致立即删除临时文件并报错
+ * - 流式写入下载目录（app.getPath('downloads')，可注入便于测试），文件名为资产原名
+ * - 600MB 上限；失败清理临时文件；**不自动执行/安装**
  *
  * ## 安全约束
  * - **只接受 https**（例外：loopback 上的 http，便于本地/内网自建更新源与测试）。
  *   更新检查会给出"下载并安装"的指引，明文通道等于把这条路径交给中间人。
- * - **不自动执行任何东西**：不下载、不写入、不启动。只返回信息 + 用系统浏览器打开链接。
- * - 限制响应体大小，避免恶意/异常的超大响应把内存吃满。
+ * - **不自动执行任何东西**：下载只落盘，不启动安装程序。
+ * - 限制响应体大小与超时，避免恶意/异常的超大响应把内存吃满或挂死。
+ * - 不输出/记录任何凭证；GitHub 请求只带公开的 User-Agent / Accept 头。
  */
 
+import { createHash, randomBytes } from 'node:crypto'
+import { mkdir, open, rename, rm } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
+import path from 'node:path'
 import { app, shell } from 'electron'
 import { z } from 'zod'
 import { parseInput } from '../../errors'
 import { createLogger } from '../../logger'
 import { getSettings } from '../settings'
 import type { IpcHandler } from '../../ipc/router'
+import {
+  DEFAULT_UPDATE_SOURCE,
+  findChecksumAsset,
+  parseGithubReleases,
+  parseSha256Sums,
+  selectDownloadAsset,
+  type GithubReleaseEntry,
+  type UpdateAsset,
+} from './github'
+import { compareVersions, isAllowedUpdateUrl, type UpdateChannel } from './util'
+
+export { compareVersions, isAllowedUpdateUrl } from './util'
+export type { UpdateChannel } from './util'
+export { DEFAULT_UPDATE_SOURCE } from './github'
+export type { GithubReleaseEntry, UpdateAsset } from './github'
 
 const log = createLogger('update')
 
 /** 响应体上限：更新清单是几百字节的 JSON，1MB 已是非常宽松的上限 */
 const MAX_MANIFEST_BYTES = 1024 * 1024
-
+/** SHA256SUMS 响应体上限（几十行文本） */
+const MAX_CHECKSUM_BYTES = 1024 * 1024
 /** 一次检查网络请求的超时 */
 const FETCH_TIMEOUT_MS = 10_000
-
-export type UpdateChannel = 'stable' | 'beta' | 'dev'
+/** 安装包下载空闲超时：超过这么久没收到数据就中止 */
+const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000
+/** 安装包大小上限：600MB（足够覆盖 Electron 安装包，同时防止写满磁盘） */
+const MAX_DOWNLOAD_BYTES = 600 * 1024 * 1024
+/** GitHub API 要求带 User-Agent；不包含任何凭证 */
+const USER_AGENT = 'terminal-1000-updater'
+const GITHUB_ACCEPT = 'application/vnd.github+json'
 
 export interface UpdateCheckResult {
   /** 当前版本 */
@@ -48,75 +76,97 @@ export interface UpdateCheckResult {
   notes?: string
   downloadUrl?: string
   publishedAt?: string
-  /** 实际使用的更新源（未配置为 null） */
+  /** 实际使用的更新源 */
   source: string | null
   /** 没拿到结果时的原因（面向用户，可直接显示） */
   reason?: string
+  /** 发布页地址（GitHub 为 release 的 html_url） */
+  releaseUrl?: string
+  /** GitHub release 的资产清单（已过滤为 https 地址） */
+  assets?: UpdateAsset[]
+  /** 是否为预发布版本 */
+  prerelease?: boolean
+}
+
+export interface UpdateDownloadResult {
+  /** 是否下载成功并通过校验 */
+  ok: boolean
+  /** 保存到本地的安装包路径（成功时） */
+  path?: string
+  bytes?: number
+  sha256?: string
+  /** 是否通过 SHA256SUMS 校验（成功恒为 true） */
+  verified: boolean
+  releaseUrl?: string
+  version?: string
+  /** 选中的资产文件名 */
+  asset?: string
+  /** 失败原因（面向用户，可直接显示） */
+  reason?: string
+}
+
+export type UpdateFetch = (url: string, init: RequestInit) => Promise<Response>
+
+/**
+ * 可注入的运行期依赖（便于单测不依赖 Electron：app.getPath('downloads') 在 node 单测里不可用）。
+ */
+export interface UpdateRuntime {
+  fetch: UpdateFetch
+  getVersion: () => string
+  getDownloadsDir: () => string
+  openExternal: (url: string) => Promise<void>
+  platform: string
+  arch: string
+  downloadIdleTimeoutMs: number
+  maxDownloadBytes: number
+}
+
+const DEFAULT_RUNTIME: UpdateRuntime = {
+  fetch: (url, init) => globalThis.fetch(url, init),
+  getVersion: () => app.getVersion(),
+  getDownloadsDir: () => app.getPath('downloads'),
+  openExternal: (url) => shell.openExternal(url),
+  platform: process.platform,
+  arch: process.arch,
+  downloadIdleTimeoutMs: DOWNLOAD_IDLE_TIMEOUT_MS,
+  maxDownloadBytes: MAX_DOWNLOAD_BYTES,
+}
+
+let runtime: UpdateRuntime = { ...DEFAULT_RUNTIME }
+
+/** 覆盖运行期依赖（测试或特殊运行环境用；只传要覆盖的字段） */
+export function configureUpdateRuntime(patch: Partial<UpdateRuntime>): void {
+  runtime = { ...runtime, ...patch }
+}
+
+/** 恢复默认运行期依赖（测试 afterEach 用） */
+export function resetUpdateRuntime(): void {
+  runtime = { ...DEFAULT_RUNTIME }
+}
+
+export interface UpdateSourceConfig {
+  url: string
+  /** github = GitHub Releases API；manifest = 环境变量指定的自建清单 */
+  kind: 'github' | 'manifest'
 }
 
 /**
- * 更新源地址。
+ * 解析当前更新源。
  *
- * 优先取环境变量 `T1000_UPDATE_URL`（便于自建源与测试），否则未配置。
- * （没有默认值：我们还没有公开发布地址，**编一个假的默认源会让"检查更新"永远失败**，
- *   那比明确说"未配置"更让人困惑。）
+ * 优先取环境变量 `T1000_UPDATE_URL`（自建源与测试，沿用原有 manifest 逻辑），
+ * 否则使用默认 GitHub Releases API（公开仓库 fetilab/terminal-1000）。
  */
-export function resolveUpdateSource(): string | null {
+export function resolveUpdateSourceConfig(): UpdateSourceConfig {
   const fromEnv = process.env.T1000_UPDATE_URL
-  if (typeof fromEnv === 'string' && fromEnv.trim() !== '') return fromEnv.trim()
-  return null
+  if (typeof fromEnv === 'string' && fromEnv.trim() !== '') {
+    return { url: fromEnv.trim(), kind: 'manifest' }
+  }
+  return { url: DEFAULT_UPDATE_SOURCE, kind: 'github' }
 }
 
-/** 更新源必须是 https；仅 loopback 允许 http（本地/内网自建源与测试） */
-export function isAllowedUpdateUrl(raw: string): { ok: boolean; reason?: string } {
-  let url: URL
-  try {
-    url = new URL(raw)
-  } catch {
-    return { ok: false, reason: '更新源不是合法 URL' }
-  }
-  if (url.protocol === 'https:') return { ok: true }
-  if (url.protocol === 'http:') {
-    const h = url.hostname
-    const loopback = h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]'
-    return loopback
-      ? { ok: true }
-      : { ok: false, reason: '更新源必须使用 https（明文通道会让更新路径暴露给中间人）' }
-  }
-  return { ok: false, reason: `不支持的协议：${url.protocol}` }
-}
-
-/**
- * 比较版本号。
- *
- * 只做**够用的**语义比较，不引依赖：
- * - 按 `.` 切分数字段逐个比
- * - **有预发布标记的版本小于同号的正式版**（`1.0.0-beta` < `1.0.0`）
- *
- * @returns a>b 返回正数，a<b 返回负数，相等返回 0
- */
-export function compareVersions(a: string, b: string): number {
-  const split = (v: string): { nums: number[]; pre: string | null } => {
-    const [core, ...rest] = v.trim().replace(/^v/, '').split('-')
-    const nums = (core ?? '').split('.').map((s) => {
-      const n = Number.parseInt(s, 10)
-      return Number.isFinite(n) ? n : 0
-    })
-    return { nums, pre: rest.length > 0 ? rest.join('-') : null }
-  }
-  const A = split(a)
-  const B = split(b)
-  const len = Math.max(A.nums.length, B.nums.length)
-  for (let i = 0; i < len; i += 1) {
-    const x = A.nums[i] ?? 0
-    const y = B.nums[i] ?? 0
-    if (x !== y) return x - y
-  }
-  // 数字段相同：有预发布标记的更小
-  if (A.pre === null && B.pre === null) return 0
-  if (A.pre === null) return 1
-  if (B.pre === null) return -1
-  return A.pre === B.pre ? 0 : A.pre > B.pre ? 1 : -1
+/** 当前更新源地址（向后兼容：保留 string | null 签名，现在总是有默认源） */
+export function resolveUpdateSource(): string | null {
+  return resolveUpdateSourceConfig().url
 }
 
 const channelEntrySchema = z.object({
@@ -127,7 +177,7 @@ const channelEntrySchema = z.object({
 })
 
 /**
- * 解析更新清单。
+ * 解析自建更新清单。
  *
  * 支持两种常见形状，减少自建源的适配成本：
  * - `{ channels: { stable: {...}, beta: {...} } }`
@@ -172,28 +222,94 @@ export function getLastUpdateResult(): UpdateCheckResult | null {
   return lastResult
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${bytes} B`
+}
+
+function describeHttpError(res: Response, kind: 'github' | 'manifest' | 'download'): Error {
+  const status = res.status
+  if (kind === 'download') return new Error(`下载源返回 HTTP ${status}`)
+  if (kind === 'github') {
+    const remaining = res.headers.get('x-ratelimit-remaining')
+    if (status === 403 && remaining === '0') {
+      const reset = res.headers.get('x-ratelimit-reset')
+      const resetMs = reset !== null && /^\d+$/.test(reset) ? Number(reset) * 1000 : null
+      const when =
+        resetMs !== null && Number.isFinite(resetMs)
+          ? `，约 ${new Date(resetMs).toISOString()} 重置`
+          : ''
+      return new Error(`GitHub API 速率限制（HTTP 403${when}）`)
+    }
+    if (status === 403) return new Error('GitHub API 拒绝访问（HTTP 403，可能触发了速率限制）')
+    if (status === 404) return new Error('GitHub 仓库或发布信息不存在（HTTP 404）')
+    if (status >= 500) return new Error(`GitHub API 暂时不可用（HTTP ${status}）`)
+    return new Error(`GitHub API 返回 HTTP ${status}`)
+  }
+  return new Error(`更新源返回 HTTP ${status}`)
+}
+
+async function fetchWithTimeout(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await runtime.fetch(url, { signal: controller.signal, headers, redirect: 'follow' })
+  } catch (err) {
+    if (controller.signal.aborted) throw new Error(`请求超时（${timeoutMs}ms）`)
+    throw err
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function readTextLimited(res: Response, maxBytes: number, what: string): Promise<string> {
+  const lenHeader = res.headers.get('content-length')
+  if (lenHeader !== null) {
+    const len = Number(lenHeader)
+    if (Number.isFinite(len) && len > maxBytes) throw new Error(`${what}异常大，已拒绝解析`)
+  }
+  const text = await res.text()
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error(`${what}异常大，已拒绝解析`)
+  return text
+}
+
+async function fetchGithubRelease(source: string, channel: UpdateChannel): Promise<GithubReleaseEntry> {
+  const res = await fetchWithTimeout(
+    source,
+    {
+      accept: GITHUB_ACCEPT,
+      'user-agent': USER_AGENT,
+      'x-github-api-version': '2022-11-28',
+    },
+    FETCH_TIMEOUT_MS,
+  )
+  if (!res.ok) throw describeHttpError(res, 'github')
+  const text = await readTextLimited(res, MAX_MANIFEST_BYTES, '更新清单')
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    throw new Error('更新源返回的不是合法 JSON')
+  }
+  const release = parseGithubReleases(raw, channel)
+  if (release === null) throw new Error(`GitHub Releases 中没有适用于 ${channel} 通道的发布版本`)
+  return release
+}
+
 /**
  * 执行一次检查。
  *
  * @param channel 更新通道
  */
 export async function checkForUpdate(channel: UpdateChannel): Promise<UpdateCheckResult> {
-  const current = app.getVersion()
-  const source = resolveUpdateSource()
-
-  if (source === null) {
-    const result: UpdateCheckResult = {
-      current,
-      latest: null,
-      hasUpdate: false,
-      channel,
-      source: null,
-      reason:
-        '尚未配置更新源，无法检查更新（本项目开源后可由发行方或自建源提供；设置环境变量 T1000_UPDATE_URL 指向版本清单）',
-    }
-    lastResult = result
-    return result
-  }
+  const current = runtime.getVersion()
+  const { url: source, kind } = resolveUpdateSourceConfig()
 
   const allowed = isAllowedUpdateUrl(source)
   if (!allowed.ok) {
@@ -210,31 +326,35 @@ export async function checkForUpdate(channel: UpdateChannel): Promise<UpdateChec
   }
 
   try {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
-    let res: Response
-    try {
-      res = await fetch(source, {
-        signal: controller.signal,
-        headers: { accept: 'application/json' },
-        redirect: 'follow',
-      })
-    } finally {
-      clearTimeout(timer)
+    let entry: {
+      version: string
+      notes?: string
+      url?: string
+      publishedAt?: string
+      assets?: UpdateAsset[]
+      prerelease?: boolean
     }
-
-    if (!res.ok) {
-      throw new Error(`更新源返回 HTTP ${res.status}`)
-    }
-
-    const text = await res.text()
-    if (text.length > MAX_MANIFEST_BYTES) {
-      throw new Error('更新清单异常大，已拒绝解析')
-    }
-
-    const entry = parseManifest(JSON.parse(text), channel)
-    if (entry === null) {
-      throw new Error('更新清单格式无法识别（需要 {channels:{...}} 或 {version,...}）')
+    if (kind === 'github') {
+      entry = await fetchGithubRelease(source, channel)
+    } else {
+      const res = await fetchWithTimeout(
+        source,
+        { accept: 'application/json', 'user-agent': USER_AGENT },
+        FETCH_TIMEOUT_MS,
+      )
+      if (!res.ok) throw describeHttpError(res, kind)
+      const text = await readTextLimited(res, MAX_MANIFEST_BYTES, '更新清单')
+      let raw: unknown
+      try {
+        raw = JSON.parse(text)
+      } catch {
+        throw new Error('更新源返回的不是合法 JSON')
+      }
+      const manifest = parseManifest(raw, channel)
+      if (manifest === null) {
+        throw new Error('更新清单格式无法识别（需要 {channels:{...}} 或 {version,...}）')
+      }
+      entry = manifest
     }
 
     // 更新源里的下载地址同样要过 https 检查：否则"检查"这一环是安全的，
@@ -252,7 +372,16 @@ export async function checkForUpdate(channel: UpdateChannel): Promise<UpdateChec
     }
     if (entry.notes !== undefined) result.notes = entry.notes
     if (safeUrl !== undefined) result.downloadUrl = safeUrl
+    else if (kind === 'github' && entry.assets !== undefined && entry.assets.length > 0) {
+      const firstAsset = entry.assets[0]
+      if (firstAsset !== undefined) result.downloadUrl = firstAsset.url
+    }
     if (entry.publishedAt !== undefined) result.publishedAt = entry.publishedAt
+    if (kind === 'github') {
+      if (entry.url !== undefined) result.releaseUrl = entry.url
+      if (entry.assets !== undefined) result.assets = entry.assets
+      if (entry.prerelease === true) result.prerelease = true
+    }
 
     lastResult = result
     log.info(`检查更新完成：当前 ${current} / 最新 ${entry.version}（${channel}），有更新=${hasUpdate}`)
@@ -274,14 +403,240 @@ export async function checkForUpdate(channel: UpdateChannel): Promise<UpdateChec
   }
 }
 
+async function* responseChunks(res: Response): AsyncGenerator<Uint8Array> {
+  const body = res.body
+  if (body !== null && typeof body.getReader === 'function') {
+    const reader = body.getReader()
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) return
+        if (value !== undefined) yield value
+      }
+    } finally {
+      try {
+        reader.releaseLock()
+      } catch {
+        /* 已释放 */
+      }
+    }
+  }
+  if (typeof res.arrayBuffer === 'function') {
+    const buf = await res.arrayBuffer()
+    if (buf.byteLength > 0) yield new Uint8Array(buf)
+    return
+  }
+  const text = await res.text()
+  if (text.length > 0) yield new TextEncoder().encode(text)
+}
+
+async function downloadToFile(
+  url: string,
+  filePath: string,
+  maxBytes: number,
+): Promise<{ bytes: number; sha256: string }> {
+  if (!isAllowedUpdateUrl(url).ok) throw new Error('安装包下载地址不是允许的 https 地址')
+  const controller = new AbortController()
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
+  const armIdle = (): void => {
+    if (idleTimer !== undefined) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, runtime.downloadIdleTimeoutMs)
+  }
+  armIdle()
+  let handle: FileHandle | undefined
+  try {
+    const res = await runtime.fetch(url, {
+      signal: controller.signal,
+      headers: { 'user-agent': USER_AGENT, accept: 'application/octet-stream, */*' },
+      redirect: 'follow',
+    })
+    if (!res.ok) throw describeHttpError(res, 'download')
+    const lenHeader = res.headers.get('content-length')
+    if (lenHeader !== null) {
+      const len = Number(lenHeader)
+      if (Number.isFinite(len) && len > maxBytes) {
+        throw new Error(`安装包过大（${formatBytes(len)}），超过上限 ${formatBytes(maxBytes)}`)
+      }
+    }
+    const fh = await open(filePath, 'w')
+    handle = fh
+    const hash = createHash('sha256')
+    let bytes = 0
+    for await (const chunk of responseChunks(res)) {
+      armIdle()
+      bytes += chunk.byteLength
+      if (bytes > maxBytes) {
+        controller.abort()
+        throw new Error(`安装包超过大小上限（${formatBytes(maxBytes)}），已中止下载`)
+      }
+      hash.update(chunk)
+      let offset = 0
+      while (offset < chunk.byteLength) {
+        const { bytesWritten } = await fh.write(chunk, offset, chunk.byteLength - offset)
+        if (bytesWritten <= 0) throw new Error('写入下载文件失败')
+        offset += bytesWritten
+      }
+    }
+    await fh.close()
+    handle = undefined
+    return { bytes, sha256: hash.digest('hex') }
+  } catch (err) {
+    if (timedOut) throw new Error(`下载超时（${runtime.downloadIdleTimeoutMs}ms 无数据）`)
+    throw err
+  } finally {
+    if (idleTimer !== undefined) clearTimeout(idleTimer)
+    if (handle !== undefined) await handle.close().catch(() => {})
+  }
+}
+
+async function fetchExpectedSha256(
+  checksumAsset: UpdateAsset,
+  assetName: string,
+): Promise<{ ok: true; hash: string } | { ok: false; reason: string }> {
+  const res = await fetchWithTimeout(
+    checksumAsset.url,
+    { accept: 'text/plain, */*', 'user-agent': USER_AGENT },
+    FETCH_TIMEOUT_MS,
+  )
+  if (!res.ok) {
+    return {
+      ok: false,
+      reason: `下载 ${checksumAsset.name} 失败：${describeHttpError(res, 'download').message}`,
+    }
+  }
+  const text = await readTextLimited(res, MAX_CHECKSUM_BYTES, checksumAsset.name)
+  const sums = parseSha256Sums(text)
+  const hash = sums.get(assetName)
+  if (hash === undefined) {
+    return { ok: false, reason: `${checksumAsset.name} 中没有 ${assetName} 的 SHA-256 记录` }
+  }
+  return { ok: true, hash }
+}
+
+/**
+ * 下载当前平台对应的安装包并校验 SHA256SUMS。
+ *
+ * 失败时返回 `{ ok: false, verified: false, reason }`（与检查更新的 reason 风格一致，
+ * IPC 调用方可直接展示）；校验失败/不一致会先删除临时文件再返回。
+ * 成功时安装包保存在下载目录，**不自动执行/安装**。
+ */
+export async function downloadUpdate(channel: UpdateChannel): Promise<UpdateDownloadResult> {
+  const { url: source, kind } = resolveUpdateSourceConfig()
+  if (kind !== 'github') {
+    return {
+      ok: false,
+      verified: false,
+      reason: '当前更新源不是 GitHub Releases，暂不支持应用内下载；请用系统浏览器打开下载页手动下载',
+    }
+  }
+  const allowed = isAllowedUpdateUrl(source)
+  if (!allowed.ok) {
+    return { ok: false, verified: false, reason: `更新源不可用：${allowed.reason ?? '地址不合法'}` }
+  }
+
+  try {
+    const release = await fetchGithubRelease(source, channel)
+    const extra: Partial<UpdateDownloadResult> = { version: release.version }
+    if (release.url !== undefined) extra.releaseUrl = release.url
+
+    const selection = selectDownloadAsset(release.assets, runtime.platform, runtime.arch)
+    if (!selection.ok || selection.asset === undefined) {
+      return {
+        ok: false,
+        verified: false,
+        reason: selection.reason ?? '该版本没有适用于当前平台的安装包',
+        ...extra,
+      }
+    }
+    const asset = selection.asset
+
+    const checksumAsset = findChecksumAsset(release.assets)
+    if (checksumAsset === undefined) {
+      return {
+        ok: false,
+        verified: false,
+        reason: `该版本未提供 SHA256SUMS 校验文件，拒绝下载（无法校验 ${asset.name}）`,
+        asset: asset.name,
+        ...extra,
+      }
+    }
+    const expected = await fetchExpectedSha256(checksumAsset, asset.name)
+    if (!expected.ok) {
+      return { ok: false, verified: false, reason: expected.reason, asset: asset.name, ...extra }
+    }
+    if (asset.size !== undefined && asset.size > runtime.maxDownloadBytes) {
+      return {
+        ok: false,
+        verified: false,
+        reason: `安装包过大（${formatBytes(asset.size)}），超过上限 ${formatBytes(runtime.maxDownloadBytes)}`,
+        asset: asset.name,
+        ...extra,
+      }
+    }
+
+    const dir = runtime.getDownloadsDir()
+    await mkdir(dir, { recursive: true })
+    const finalPath = path.join(dir, asset.name)
+    const tempPath = path.join(
+      dir,
+      `.${asset.name}.${process.pid}.${randomBytes(6).toString('hex')}.part`,
+    )
+    let tempCreated = false
+    try {
+      tempCreated = true
+      const downloaded = await downloadToFile(asset.url, tempPath, runtime.maxDownloadBytes)
+      if (downloaded.sha256 !== expected.hash) {
+        throw new Error(
+          `SHA-256 校验失败：期望 ${expected.hash}，实际 ${downloaded.sha256}（已删除下载的临时文件）`,
+        )
+      }
+      // 覆盖同名旧文件（不询问，简单可靠）；先删再 rename 以兼容 Windows
+      await rm(finalPath, { force: true })
+      await rename(tempPath, finalPath)
+      tempCreated = false
+      const result: UpdateDownloadResult = {
+        ok: true,
+        path: finalPath,
+        bytes: downloaded.bytes,
+        sha256: downloaded.sha256,
+        verified: true,
+        asset: asset.name,
+        ...extra,
+      }
+      log.info(`更新安装包已下载并通过 SHA-256 校验：${asset.name}（${downloaded.bytes} 字节）`)
+      return result
+    } catch (err) {
+      if (tempCreated) await rm(tempPath, { force: true }).catch(() => {})
+      throw err
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    log.warn('下载更新安装包失败', err)
+    return { ok: false, verified: false, reason: `下载更新失败：${message}` }
+  }
+}
+
+function currentUpdateChannel(): UpdateChannel {
+  try {
+    const ch = getSettings().app?.updateChannel
+    if (ch === 'stable' || ch === 'beta' || ch === 'dev') return ch
+  } catch {
+    /* 设置读不到就用默认通道 */
+  }
+  return 'stable'
+}
+
 /** 启动时按设置自动检查（有新版本时由界面提示；不发静默下载） */
 export function scheduleStartupCheck(): void {
   setTimeout(() => {
     try {
       const settings = getSettings()
       if (settings.app?.autoCheckUpdate === false) return
-      const channel = (settings.app?.updateChannel ?? 'stable') as UpdateChannel
-      void checkForUpdate(channel)
+      void checkForUpdate(currentUpdateChannel())
     } catch (err) {
       log.warn('启动检查更新失败', err)
     }
@@ -296,36 +651,27 @@ const openSchema = z.object({ url: z.string().min(1) })
 export const updateHandlers: Record<string, IpcHandler> = {
   /** 当前版本与上次检查结果（不发网络请求） */
   getInfo: () => {
-    let channel: UpdateChannel = 'stable'
-    try {
-      channel = (getSettings().app?.updateChannel ?? 'stable') as UpdateChannel
-    } catch {
-      /* 设置读不到就用默认通道 */
-    }
-    return { current: app.getVersion(), channel, last: lastResult }
+    return { current: runtime.getVersion(), channel: currentUpdateChannel(), last: lastResult }
   },
 
   /** 主动检查更新（走网络） */
   check: async (payload) => {
     const { channel } = parseInput(checkSchema, payload ?? {})
-    const effChannel =
-      channel ??
-      (() => {
-        try {
-          return (getSettings().app?.updateChannel ?? 'stable') as UpdateChannel
-        } catch {
-          return 'stable' as UpdateChannel
-        }
-      })()
-    return checkForUpdate(effChannel)
+    return checkForUpdate(channel ?? currentUpdateChannel())
   },
 
-  /** 用系统浏览器打开下载页（**不自动下载/安装**） */
+  /** 用系统浏览器打开下载页（不自动下载/安装） */
   openDownload: async (payload) => {
     const { url } = parseInput(openSchema, payload)
     const allowed = isAllowedUpdateUrl(url)
     if (!allowed.ok) throw new Error(allowed.reason ?? '地址不被允许')
-    await shell.openExternal(url)
+    await runtime.openExternal(url)
     return { opened: true }
+  },
+
+  /** 下载当前平台对应的安装包并校验 SHA256SUMS（保存到下载目录，不自动安装） */
+  download: async (payload) => {
+    const { channel } = parseInput(checkSchema, payload ?? {})
+    return downloadUpdate(channel ?? currentUpdateChannel())
   },
 }

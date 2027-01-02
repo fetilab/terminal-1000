@@ -122,7 +122,7 @@ export type NotesFilter = 'all' | 'favorites' | 'trash' | `folder:${string}`
  */
 export interface BroadcastMember {
   sessionId: string
-  kind: 'ssh' | 'pty' | 'telnet'
+  kind: 'ssh' | 'pty' | 'telnet' | 'serial'
   title: string
   writable: boolean
 }
@@ -165,6 +165,7 @@ export type SettingsSectionId =
   | 'sync'
   | 'security'
   | 'vault'
+  | 'keys'
 
 /** 分组过滤器：前四个是固定视图，其余是分组 id */
 export const FILTER_ALL = '__all__'
@@ -175,7 +176,7 @@ export const FILTER_FREQUENT = '__frequent__'
 export type SortKey = 'name' | 'address' | 'latency' | 'status' | 'updated'
 export type SortDir = 'asc' | 'desc'
 
-export type TabKind = 'ssh' | 'local' | 'telnet' | 'vnc' | 'rdp' | 'tunnel'
+export type TabKind = 'ssh' | 'local' | 'telnet' | 'serial' | 'vnc' | 'rdp' | 'tunnel'
 export type PaneLayout = 'single' | 'hsplit' | 'vsplit'
 
 export interface TerminalTab {
@@ -596,6 +597,7 @@ const DEFAULT_PORTS: Record<ConnectionKind, number> = {
   telnet: 23,
   tunnel: 0,
   vnc: 5901,
+  serial: 0,
 }
 
 export function defaultPort(kind: ConnectionKind): number {
@@ -606,6 +608,9 @@ export function defaultPort(kind: ConnectionKind): number {
 export function connectionAddress(conn: UiConnection): string {
   if (conn.kind === 'tunnel') {
     return `${conn.localHost}:${conn.localPort} → ${conn.remoteHost}:${conn.remotePort}`
+  }
+  if (conn.kind === 'serial') {
+    return `${conn.path} @${conn.baudRate}`
   }
   const port = conn.port
   const def = defaultPort(conn.kind)
@@ -639,6 +644,7 @@ export function collectGroupIds(nodes: GroupNode[], rootId: string, acc: string[
 /** 主机名（tunnel 没有单一 host，用两端拼出来参与搜索）。 */
 export function connectionHost(conn: UiConnection): string {
   if (conn.kind === 'tunnel') return `${conn.localHost} ${conn.remoteHost}`
+  if (conn.kind === 'serial') return conn.path
   return conn.host
 }
 
@@ -738,7 +744,7 @@ export function selectVisibleConnections(s: AppState): VisibleResult {
 
 /** 协议标签上的计数 */
 export function selectProtocolCounts(s: AppState): Record<ConnectionKind, number> {
-  const counts: Record<ConnectionKind, number> = { ssh: 0, rdp: 0, telnet: 0, tunnel: 0, vnc: 0 }
+  const counts: Record<ConnectionKind, number> = { ssh: 0, rdp: 0, telnet: 0, tunnel: 0, vnc: 0, serial: 0 }
   for (const c of s.connections) counts[c.kind] += 1
   return counts
 }
@@ -1724,9 +1730,10 @@ export function sessionWritePayload(
   kind: TabKind,
   sessionId: string,
   data: string,
-): { domain: 'ssh' | 'telnet' | 'pty'; payload: Record<string, unknown> } {
+): { domain: 'ssh' | 'telnet' | 'serial' | 'pty'; payload: Record<string, unknown> } {
   if (kind === 'local') return { domain: 'pty', payload: { ptyId: sessionId, data } }
   if (kind === 'telnet') return { domain: 'telnet', payload: { sessionId, data } }
+  if (kind === 'serial') return { domain: 'serial', payload: { sessionId, data } }
   return { domain: 'ssh', payload: { sessionId, data } }
 }
 
@@ -1770,6 +1777,9 @@ export function setActiveTab(tabId: string | null): void {
 
 export function closeTab(tabId: string): void {
   const tab = state.tabs.find((t) => t.tabId === tabId)
+  clearReconnectState(tabId)
+  closingTabIds.add(tabId)
+  setTimeout(() => closingTabIds.delete(tabId), 5000)
   // 先请求断开，再移除标签；断开失败不影响 UI 收敛
   if (tab?.sessionId) {
     // ssh 是 disconnect({sessionId})，pty 是 close({ptyId}) —— 动作名与字段名都不同
@@ -1783,6 +1793,8 @@ export function closeTab(tabId: string): void {
       void invoke('rdp', 'disconnect', { sessionId: tab.sessionId }).catch(() => undefined)
     } else if (tab.kind === 'tunnel') {
       void invoke('forward', 'close', { tunnelId: tab.sessionId }).catch(() => undefined)
+    } else if (tab.kind === 'serial') {
+      void invoke('serial', 'close', { sessionId: tab.sessionId }).catch(() => undefined)
     } else {
       void invoke('pty', 'close', { ptyId: tab.sessionId }).catch(() => undefined)
     }
@@ -1829,14 +1841,95 @@ export function toggleTabFiles(tabId: string): void {
  * 注意：这里只负责「建标签 + 发起连接」，后续状态完全由 SSH_STATE 事件驱动，
  * 不在渲染层做乐观状态猜测——否则事件与本地状态会互相打架。
  */
-export async function connectTo(connection: UiConnection): Promise<TerminalTab | null> {
+export interface ConnectToOptions {
+  /** 复用已有标签位置（自动重连原地替换） */
+  replaceTabId?: string
+}
+
+/* ── 断线自动重连 ─────────────────────────────────────
+ * 仅对「已经成功就绪过」的会话在意外断开/失败时重试（避免密码错误等
+ * 连接阶段失败被反复重试）。最多 3 次，退避 1s / 2s / 4s；关闭标签即取消。
+ */
+const AUTO_RECONNECT_DELAYS_MS = [1000, 2000, 4000] as const
+const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const reconnectAttempts = new Map<string, number>()
+const reconnectEligible = new Set<string>()
+const closingTabIds = new Set<string>()
+
+function cancelReconnect(tabId: string): void {
+  const timer = reconnectTimers.get(tabId)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    reconnectTimers.delete(tabId)
+  }
+}
+
+function markReconnectReady(tabId: string): void {
+  cancelReconnect(tabId)
+  reconnectAttempts.delete(tabId)
+  reconnectEligible.add(tabId)
+}
+
+function clearReconnectState(tabId: string): void {
+  cancelReconnect(tabId)
+  reconnectAttempts.delete(tabId)
+  reconnectEligible.delete(tabId)
+}
+
+function markSessionReady(sessionId: string): void {
+  const tab = state.tabs.find((t) => t.sessionId === sessionId)
+  if (tab) markReconnectReady(tab.tabId)
+}
+
+function scheduleReconnectForTab(tabId: string): void {
+  const tab = state.tabs.find((t) => t.tabId === tabId)
+  if (!tab || !tab.connectionId) return
+  if (closingTabIds.has(tab.tabId)) return
+  if (!reconnectEligible.has(tab.tabId)) return
+  if (reconnectTimers.has(tab.tabId)) return
+  const attempts = reconnectAttempts.get(tab.tabId) ?? 0
+  if (attempts >= AUTO_RECONNECT_DELAYS_MS.length) return
+  void invoke<'settings', 'get', { path: string }, { value?: unknown }>('settings', 'get', {
+    path: 'app.autoReconnect',
+  })
+    .then((res) => {
+      if (res?.value === false) return
+      if (reconnectTimers.has(tab.tabId) || closingTabIds.has(tab.tabId)) return
+      const current = state.tabs.find((t) => t.tabId === tab.tabId)
+      if (!current || !current.connectionId) return
+      const n = reconnectAttempts.get(tab.tabId) ?? 0
+      if (n >= AUTO_RECONNECT_DELAYS_MS.length) return
+      const delay = AUTO_RECONNECT_DELAYS_MS[n] ?? 4000
+      const timer = setTimeout(() => {
+        reconnectTimers.delete(tab.tabId)
+        if (closingTabIds.has(tab.tabId)) return
+        const live = state.tabs.find((t) => t.tabId === tab.tabId)
+        const conn = live?.connectionId ? getConnection(live.connectionId) : undefined
+        if (!live || !conn) return
+        reconnectAttempts.set(tab.tabId, n + 1)
+        void connectTo(conn, { replaceTabId: tab.tabId })
+      }, delay)
+      reconnectTimers.set(tab.tabId, timer)
+    })
+    .catch(() => undefined)
+}
+
+function scheduleReconnectForSession(sessionId: string): void {
+  const tab = state.tabs.find((t) => t.sessionId === sessionId)
+  if (tab) scheduleReconnectForTab(tab.tabId)
+}
+
+export async function connectTo(
+  connection: UiConnection,
+  options: ConnectToOptions = {},
+): Promise<TerminalTab | null> {
   // 每次显式连接都开一个新会话标签：同一台目标主机允许多开（例如一个跑前台服务、
   // 另一个看日志）。这里不再按 connectionId 做幂等合并 —— 否则「连接」按钮与
   // 双击行永远只把焦点切回旧标签，用户无法对同一主机开第二个会话。
   // 仍需防止同一手势重复触发：按钮点击与行双击已由 ConnectionList 的 target 判定隔离。
 
   // 设置允许改回「切到已有会话」（旧的单会话行为）：只有用户显式选择时才复用。
-  if (state.reopenBehavior === 'focus-existing') {
+  if (!options.replaceTabId && state.reopenBehavior === 'focus-existing') {
     const alive = findReusableTab(state.tabs, connection.id)
     if (alive) {
       setState({ activeTabId: alive.tabId, view: 'console' })
@@ -1871,6 +1964,8 @@ export async function connectTo(connection: UiConnection): Promise<TerminalTab |
   const kind: TabKind =
     effective.kind === 'telnet'
       ? 'telnet'
+      : effective.kind === 'serial'
+        ? 'serial'
       : effective.kind === 'vnc'
         ? 'vnc'
         : effective.kind === 'rdp'
@@ -1887,13 +1982,35 @@ export async function connectTo(connection: UiConnection): Promise<TerminalTab |
     state: 'connecting',
     // telnet 连接没有 options.encoding（是另一个类型），只有 ssh 才有
     encoding:
-      (effective.kind === 'ssh' ? (effective.options?.encoding as TerminalEncoding) : undefined) ??
-      'utf-8',
+      (effective.kind === 'ssh'
+        ? (effective.options?.encoding as TerminalEncoding)
+        : effective.kind === 'serial'
+          ? (effective.encoding as TerminalEncoding | undefined)
+          : undefined) ?? 'utf-8',
   })
-  setState((s) => ({ tabs: [...s.tabs, tab], activeTabId: tab.tabId, view: 'console' }))
+  if (options.replaceTabId) {
+    tab.tabId = options.replaceTabId
+    setState((s) => ({
+      tabs: s.tabs.map((t) => (t.tabId === options.replaceTabId ? tab : t)),
+      activeTabId: tab.tabId,
+      view: 'console',
+    }))
+  } else {
+    setState((s) => ({ tabs: [...s.tabs, tab], activeTabId: tab.tabId, view: 'console' }))
+  }
 
   try {
-    if (effective.kind === 'vnc') {
+    if (effective.kind === 'serial') {
+      const res = await invoke<'serial', 'open', { connection: UiConnection }, { sessionId: string }>(
+        'serial',
+        'open',
+        { connection: effective },
+      )
+      if (res?.sessionId) {
+        updateTab(tab.tabId, { sessionId: res.sessionId, state: 'ready' })
+        touchConnection(effective.id)
+      }
+    } else if (effective.kind === 'vnc') {
       const res = await invoke<'vnc', 'connect', { connection: UiConnection }, { sessionId: string }>(
         'vnc',
         'connect',
@@ -1946,6 +2063,10 @@ export async function connectTo(connection: UiConnection): Promise<TerminalTab |
     const message = errorText(err)
     updateTab(tab.tabId, { state: 'failed', message })
     toast.error(`连接 ${effective.name} 失败：${message}`)
+    if (options.replaceTabId) scheduleReconnectForTab(tab.tabId)
+  }
+  if (state.tabs.some((t) => t.tabId === tab.tabId && t.state === 'ready')) {
+    markReconnectReady(tab.tabId)
   }
   // 返回建立后的标签快照（带 sessionId），供并发分组/测试钩子精确拿到本次会话，
   // 而不是从 tabs 末尾或按 connectionId 反查 —— 同一连接多开后旧会话会串。
@@ -2234,6 +2355,8 @@ export function wireEvents(): void {
         t.sessionId === p.sessionId ? { ...t, state: p.state, message: p.message } : t,
       ),
     }))
+    if (p.state === 'ready') markSessionReady(p.sessionId)
+    else if (p.state === 'disconnected' || p.state === 'failed') scheduleReconnectForSession(p.sessionId)
   })
 
   subscribe(Events.SSH_ERROR, (p) => {
@@ -2243,6 +2366,7 @@ export function wireEvents(): void {
       ),
     }))
     toast.error(`会话错误：${p.message}`)
+    scheduleReconnectForSession(p.sessionId)
   })
 
   subscribe(Events.SSH_CLOSED, (p) => {
@@ -2253,6 +2377,7 @@ export function wireEvents(): void {
           : t,
       ),
     }))
+    scheduleReconnectForSession(p.sessionId)
   })
 
   subscribe(Events.SSH_AUTH_RESULT, (p) => {
@@ -2265,6 +2390,8 @@ export function wireEvents(): void {
         t.sessionId === p.sessionId ? { ...t, state: p.state, message: p.message } : t,
       ),
     }))
+    if (p.state === 'ready') markSessionReady(p.sessionId)
+    else if (p.state === 'disconnected' || p.state === 'failed') scheduleReconnectForSession(p.sessionId)
   })
 
   subscribe(Events.TELNET_CLOSED, (p) => {
@@ -2275,6 +2402,28 @@ export function wireEvents(): void {
           : t,
       ),
     }))
+    scheduleReconnectForSession(p.sessionId)
+  })
+
+  subscribe(Events.SERIAL_STATE, (p) => {
+    setState((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.sessionId === p.sessionId ? { ...t, state: p.state, message: p.message } : t,
+      ),
+    }))
+    if (p.state === 'ready') markSessionReady(p.sessionId)
+    else if (p.state === 'disconnected' || p.state === 'failed') scheduleReconnectForSession(p.sessionId)
+  })
+
+  subscribe(Events.SERIAL_CLOSED, (p) => {
+    setState((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.sessionId === p.sessionId
+          ? { ...t, state: 'disconnected', message: p.reason ?? '串口已关闭' }
+          : t,
+      ),
+    }))
+    scheduleReconnectForSession(p.sessionId)
   })
 
   // 选项协商：Telnet"连上却键盘没反应"几乎都是协商没谈拢，留着给 UI 定位
@@ -2314,6 +2463,8 @@ export function wireEvents(): void {
         t.sessionId === p.sessionId ? { ...t, state: p.state, message: p.message } : t,
       ),
     }))
+    if (p.state === 'ready') markSessionReady(p.sessionId)
+    else if (p.state === 'disconnected' || p.state === 'failed') scheduleReconnectForSession(p.sessionId)
   })
 
   subscribe(Events.RDP_STATE, (p) => {
@@ -2322,6 +2473,8 @@ export function wireEvents(): void {
         t.sessionId === p.sessionId ? { ...t, state: p.state, message: p.message } : t,
       ),
     }))
+    if (p.state === 'ready') markSessionReady(p.sessionId)
+    else if (p.state === 'disconnected' || p.state === 'failed') scheduleReconnectForSession(p.sessionId)
   })
 
   // RDP 进程退出：外部窗口被关掉和崩溃是两件事，措辞在视图里区分
@@ -2339,6 +2492,7 @@ export function wireEvents(): void {
           : t,
       ),
     }))
+    scheduleReconnectForSession(p.sessionId)
   })
 
   subscribe(Events.FORWARD_STATE, (p) => {

@@ -7,6 +7,34 @@
 "修复了 X 的问题"。因为这个项目里有一批缺陷属于"看起来正常、实际从未生效"，
 把根因写下来，比写"已修复"对后来者有用得多。
 
+## [0.6.0] - 2027-01-02
+
+### 新增
+
+**串口连接**：新增「串口」协议，支持端口枚举 / 手动路径、波特率（含自定义）、数据位 / 校验 / 停止位、流控（RTS/CTS、XON/XOFF）、终端编码（UTF-8/GBK/GB18030/Big5/Latin-1）与本地回显；复用终端内核/录制/广播/Shell Integration。
+
+**SSH 密钥管理器**：设置新增「SSH 密钥」分区——生成 ed25519 / rsa(2048/3072/4096) 密钥、公钥/私钥复制、导入密钥、已保存凭证列表与删除、known_hosts 指纹列表与忘记。新增 ssh.generateKeyPair / listKnownHosts / forgetKnownHost 与 store.deleteCredential IPC。
+
+**VNC ZRLE 与本地光标**：VNC 客户端声明并解码 ZRLE（跨矩形共享 DEFLATE 流、solid/palette/RLE/raw、palette RLE），真实 TigerVNC 确认使用 ZRLE；声明 Cursor(-239)/CursorPos(-240) 伪编码，VncViewer 本地渲染远端光标形状。
+
+**监控历史曲线与阈值告警**：每个会话维护 CPU/内存/磁盘/网络历史环形缓冲，新增 monitor.getHistory；监控面板显示四条 sparkline 曲线，顶部齿轮可配置告警阈值，超阈值时合并弹系统通知。
+
+**会话录制增强**：新增「新会话自动开始录制」与录制保留天数清理；录制列表支持导出 asciinema v2 `.cast` 文件。
+
+**断线自动重连**：SSH / Telnet / 串口 / VNC / RDP 意外断开（且此前已就绪）时自动按 1s/2s/4s 退避重连，最多 3 次，原地复用标签页；可在设置关闭。
+
+**多窗口**：新增 app.newWindow IPC、托盘菜单「新建窗口」、默认快捷键 Ctrl+Shift+N、设置 → 维护面板按钮。
+
+**诊断包导出**：设置 → 维护面板可导出 JSON 诊断包（环境信息、脱敏后的设置、最近日志尾部），机密字段一律替换为 ***。
+
+**更新检查与下载校验**：默认更新源改为 GitHub Releases API（保留 T1000_UPDATE_URL 覆盖）；解析 stable/beta 通道、资产列表；新增 update.download 按平台下载对应安装包并校验 SHA256SUMS（失败清理临时文件、不自动安装）；维护面板新增检查/下载/打开发布页按钮。
+
+**SSH ForwardAgent / IdentitiesOnly**：连接表单新增开关，ssh2 配置支持 agent 转发与仅使用显式私钥；OpenSSH 导入不再静默丢弃这两个字段。
+
+### 修复
+
+**ForwardAgent 导入静默丢失**、**IdentitiesOnly 未映射**、**更新源永远未配置** 等审计问题已修复。
+
 ## [0.5.10] - 2027-01-01
 
 ### 修复
